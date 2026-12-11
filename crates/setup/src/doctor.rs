@@ -65,6 +65,23 @@ pub struct DoctorReport {
     pub checks: Vec<Check>,
 }
 
+/// The copies that are different files. A PATH folder that is a symlink to another one (`/bin` ->
+/// `/usr/bin`) spells the same program twice, and that is not a second copy (#1550).
+fn distinct_programs(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for path in paths {
+        let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !seen.contains(&key) {
+            seen.push(key);
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Runs the read-only checks: the CLI binary, each selected app's registration and skills, and,
+/// when asked, the engines and an MCP self-test.
 pub fn doctor(host: &Host, req: &DoctorRequest) -> DoctorReport {
     let mut checks = Vec::new();
 
@@ -77,7 +94,7 @@ pub fn doctor(host: &Host, req: &DoctorRequest) -> DoctorReport {
             Check::new("binary", CheckStatus::Fail, "craft-anything-cli was not found.").fix("Install Craft Anything; the CLI ships next to the desktop app."),
         ),
     }
-    let on_path = craft_anything_platform::which_all("craft-anything-cli");
+    let on_path = distinct_programs(craft_anything_platform::which_all("craft-anything-cli"));
     if on_path.len() > 1 {
         let list: Vec<String> = on_path.iter().map(|p| p.display().to_string()).collect();
         checks.push(
@@ -101,15 +118,15 @@ pub fn doctor(host: &Host, req: &DoctorRequest) -> DoctorReport {
             skill_dirs.push(c.skills_dir.clone());
         }
         let setup_cmd = format!("craft-anything-cli setup --client {}", c.id);
-        let text = match std::fs::read_to_string(&c.config) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        let text = match crate::plan::read_text(&c.config) {
+            Ok(Some(t)) => t,
+            Ok(None) => {
                 let st = if explicit { CheckStatus::Fail } else { CheckStatus::Info };
                 checks.push(Check::new(name, st, format!("{} is installed but not connected.", c.display)).fix(setup_cmd));
                 continue;
             }
             Err(e) => {
-                checks.push(Check::new(name, CheckStatus::Fail, format!("Can't read {}: {e}", c.config.display())).fix("Check the file's permissions."));
+                checks.push(Check::new(name, CheckStatus::Fail, e.reason(&c.config)).fix(e.fix(&c.config, &format!("run {setup_cmd}"))));
                 continue;
             }
         };
@@ -126,12 +143,20 @@ pub fn doctor(host: &Host, req: &DoctorRequest) -> DoctorReport {
             }
             Ok(Some(e)) => {
                 let desired = cli.as_ref().map(|p| c.desired_entry(&[p.display().to_string(), "mcp".into()]));
-                let program_ok = entry_command(&e).and_then(|v| v.into_iter().next()).is_some_and(|p| Path::new(&p).is_file());
+                // The app starts a bare name from PATH, so look for it there (and in the usual
+                // install folders), not in doctor's own folder.
+                let program_ok = entry_command(&e).and_then(|v| v.into_iter().next()).is_some_and(|p| {
+                    let path = Path::new(&p);
+                    if path.components().count() == 1 { craft_anything_platform::which(&p).is_some() } else { path.is_file() }
+                });
                 if config::is_disabled(c, &text) {
                     Check::new(name, CheckStatus::Warn, format!("{} lists Craft Anything as disabled.", c.display)).fix(setup_cmd)
+                } else if config::entry_turned_off(c, &text) {
+                    Check::new(name, CheckStatus::Warn, format!("{} has Craft Anything turned off (enabled = false).", c.display))
+                        .fix(format!("Set enabled = true (or remove it) under [mcp_servers.craft-anything] in {}.", c.config.display()))
                 } else if !program_ok {
                     Check::new(name, CheckStatus::Fail, format!("{} points to a craft-anything-cli that no longer exists.", c.display)).fix(setup_cmd)
-                } else if desired.as_ref() == Some(&e) {
+                } else if desired.as_ref().is_some_and(|d| c.entry_is_current(&e, d)) {
                     Check::new(name, CheckStatus::Ok, format!("{} is connected.", c.display))
                 } else {
                     Check::new(name, CheckStatus::Warn, format!("{} is connected to a different copy or shape of the command.", c.display)).fix(setup_cmd)
@@ -154,14 +179,8 @@ pub fn doctor(host: &Host, req: &DoctorRequest) -> DoctorReport {
 
     // Optional engines.
     if req.engines {
-        let settings = craft_anything_engine::Settings::load();
-        for e in craft_anything_engines::ENGINES {
-            let name = format!("engine:{}", e.id);
-            checks.push(match settings.engine_path(e.id) {
-                Some(p) => Check::new(name, CheckStatus::Ok, format!("{}: {}", e.name, p.display())),
-                None => Check::new(name, CheckStatus::Info, format!("{} not found (optional; {}).", e.name, e.needed_for)),
-            });
-        }
+        let java_home = std::env::var_os("JAVA_HOME").map(PathBuf::from);
+        checks.extend(engine_checks(&craft_anything_engine::Settings::load(), java_home.as_deref()));
     }
 
     // MCP self-test.
@@ -176,6 +195,124 @@ pub fn doctor(host: &Host, req: &DoctorRequest) -> DoctorReport {
     DoctorReport { healthy, checks }
 }
 
+/// One check per optional engine; for Ghidra, the state from the one status verdict (usable,
+/// kept legacy, incomplete, unsupported) and which Java it runs on, found the way its launcher
+/// looks ([`java_in_use`]): that needn't be the Java on PATH that `engine:java` reports.
+/// `inherited` is this program's `JAVA_HOME`.
+///
+/// [`java_in_use`]: craft_anything_engines::ghidra::get::java_in_use
+fn engine_checks(settings: &craft_anything_engine::Settings, inherited: Option<&Path>) -> Vec<Check> {
+    use craft_anything_engines::ghidra::get;
+    let mut checks = Vec::new();
+    for e in craft_anything_engines::ENGINES {
+        let name = format!("engine:{}", e.id);
+        if e.id == get::ID {
+            checks.extend(ghidra_checks(settings, inherited));
+            continue;
+        }
+        checks.push(match settings.engine_path(e.id) {
+            Some(p) => Check::new(name, CheckStatus::Ok, format!("{}: {}", e.name, p.display())),
+            None => Check::new(name, CheckStatus::Info, format!("{} not found (optional; {}).", e.name, e.needed_for)),
+        });
+    }
+    checks
+}
+
+/// The two checks for Ghidra itself: one for the install (its state, where it was found) and one
+/// for the Java it will run on.
+fn ghidra_checks(settings: &craft_anything_engine::Settings, inherited: Option<&Path>) -> Vec<Check> {
+    use craft_anything_engines::ghidra::get::{self, GhidraJava, GhidraState, java_in_use};
+    let mut checks = Vec::new();
+    let st = settings.ghidra_status();
+    let version = get::VERSION;
+    let name = "engine:ghidra";
+    match &st.state {
+        GhidraState::NotFound => checks.push(Check::new(
+            name,
+            CheckStatus::Info,
+            format!("Ghidra not found (optional; {}).", craft_anything_engines::engine(get::ID).map(|e| e.needed_for).unwrap_or("Deep mode")),
+        )),
+        GhidraState::Incomplete => {
+            let mut c = Check::new(
+                name,
+                CheckStatus::Warn,
+                format!(
+                    "Ghidra's install is incomplete: the folder{} has no headless launcher in it.",
+                    st.install.as_ref().map(|i| format!(" ({})", i.launcher.display())).unwrap_or_default()
+                ),
+            );
+            c = c.fix(format!("Reinstall Ghidra {version} from Settings → Engines, or choose its folder there."));
+            checks.push(c);
+        }
+        GhidraState::UnsupportedVersion => checks.push(
+            Check::new(
+                name,
+                CheckStatus::Fail,
+                format!("The Ghidra here{} isn't supported any more.", st.install.as_ref().map(|i| format!(" ({})", i.launcher.display())).unwrap_or_default()),
+            )
+            .fix(format!("Install Ghidra {version} from Settings → Engines.")),
+        ),
+        state => {
+            let install = st.install.as_ref();
+            let version = install.and_then(|i| i.version_hint.as_ref()).map(|v| v.to_string()).unwrap_or_else(|| "unknown version".into());
+            let source = install.map(|i| i.source.label()).unwrap_or_default();
+            let status = match state {
+                GhidraState::Ready => CheckStatus::Ok,
+                GhidraState::Legacy => CheckStatus::Info,
+                _ => CheckStatus::Warn,
+            };
+            let text = match state {
+                GhidraState::Legacy => {
+                    format!("Ghidra {version} is here ({source}) and still works; Ghidra {} can be installed from Settings → Engines.", get::VERSION)
+                }
+                _ => format!("Ghidra {version}: {}, from {source}.", install.map(|i| i.launcher.display().to_string()).unwrap_or_default()),
+            };
+            checks.push(Check::new(name, status, text));
+        }
+    }
+    if let Some(launcher) = st.install.as_ref().map(|i| i.launcher.clone()) {
+        let name = "engine:ghidra-java";
+        let set = settings.ghidra_java();
+        let fix = format!("Set Ghidra's Java folder in Settings → Engines, or install Java {} or newer.", get::JAVA_MAJOR);
+        checks.push(match java_in_use(&launcher, set.as_deref(), inherited) {
+            GhidraJava::Override(dir) => match set.filter(|s| *s != dir) {
+                Some(s) => Check::new(
+                    name,
+                    CheckStatus::Warn,
+                    format!(
+                        "Ghidra runs on the Java in {}, from JAVA_HOME_OVERRIDE in its launch.properties, not the one set for it ({}).",
+                        dir.display(),
+                        s.display()
+                    ),
+                )
+                .fix("Remove the JAVA_HOME_OVERRIDE line from Ghidra's support/launch.properties to use the Java set in Settings."),
+                None => Check::new(name, CheckStatus::Ok, format!("Ghidra runs on the Java in {} (from its launch.properties).", dir.display())),
+            },
+            GhidraJava::Home { dir, configured: true } => Check::new(name, CheckStatus::Ok, format!("Ghidra runs on the Java in {}.", dir.display())),
+            GhidraJava::Home { dir, configured: false } => {
+                Check::new(name, CheckStatus::Info, format!("No Java is set for Ghidra, so it runs on JAVA_HOME ({}).", dir.display()))
+            }
+            GhidraJava::OnPath(p) => Check::new(name, CheckStatus::Info, format!("No Java is set for Ghidra, so it runs on {} from PATH.", p.display())),
+            GhidraJava::TooOld { dir, found, needed } => Check::new(
+                name,
+                CheckStatus::Fail,
+                format!("Ghidra runs on Java {found} ({}), which is too old: Ghidra {version} needs Java {needed}.", dir.display()),
+            )
+            .fix(format!("Install Java {needed} from Settings → Engines (Ghidra's setup brings it), or choose a newer Java folder there.")),
+            GhidraJava::Unknown(dir) => Check::new(
+                name,
+                CheckStatus::Warn,
+                format!("The Java in {} can't be read for its version, so it isn't known to be new enough for Ghidra.", dir.display()),
+            )
+            .fix(fix),
+            GhidraJava::NotJava(dir) => {
+                Check::new(name, CheckStatus::Warn, format!("The Java folder set for Ghidra ({}) has no bin/java.", dir.display())).fix(fix)
+            }
+            GhidraJava::Missing => Check::new(name, CheckStatus::Warn, "Ghidra is installed but no Java was found for it.").fix(fix),
+        });
+    }
+    checks
+}
 /// Start an MCP server over stdio, send `initialize` + `initialized` + `tools/list`, close stdin,
 /// and check the answers.
 pub fn mcp_self_test(program: &str, args: &[String], timeout: Duration) -> Check {
@@ -235,6 +372,124 @@ pub fn mcp_self_test(program: &str, args: &[String], timeout: Duration) -> Check
         return Check::new(name, CheckStatus::Fail, format!("The MCP server's tool list is missing {session}."));
     }
     Check::new(name, CheckStatus::Ok, format!("MCP server answered (protocol {protocol}, {} tools listed).", tools.len()))
+}
+
+#[cfg(test)]
+mod duplicate_copy_tests {
+    use super::*;
+
+    #[test]
+    fn the_same_path_twice_is_one_copy() {
+        let path = PathBuf::from("craft-anything-cli");
+        assert_eq!(distinct_programs(vec![path.clone(), path.clone()]), [path]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_file_reached_through_a_symlinked_folder_is_not_a_second_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("usr-bin");
+        std::fs::create_dir(&real).unwrap();
+        let name = "craft-anything-cli";
+        let program = real.join(name);
+        std::fs::write(&program, "").unwrap();
+        let link = dir.path().join("bin");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(distinct_programs(vec![link.join(name), program.clone()]), [link.join(name)]);
+    }
+}
+
+#[cfg(test)]
+mod engine_check_tests {
+    use super::*;
+
+    fn ghidra_java(checks: &[Check]) -> Option<&Check> {
+        checks.iter().find(|c| c.name == "engine:ghidra-java")
+    }
+
+    fn jdk(at: &Path) -> PathBuf {
+        std::fs::create_dir_all(at.join("bin")).unwrap();
+        std::fs::write(at.join("bin").join(if cfg!(windows) { "java.exe" } else { "java" }), "").unwrap();
+        // A version the doctor can read, the way a real JDK's release file says it.
+        std::fs::write(at.join("release"), "JAVA_VERSION=\"25.0.1\"\n").unwrap();
+        at.to_path_buf()
+    }
+
+    #[test]
+    fn doctor_names_the_java_ghidra_runs_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = craft_anything_engine::Settings::default();
+        s.engines.store_dir = Some(dir.path().join("engines"));
+        s.engines.only_configured = true;
+        assert!(ghidra_java(&engine_checks(&s, None)).is_none(), "nothing to say without Ghidra");
+
+        let ghidra = dir.path().join("ghidra");
+        std::fs::create_dir_all(ghidra.join("support")).unwrap();
+        std::fs::write(ghidra.join("support").join(if cfg!(windows) { "analyzeHeadless.bat" } else { "analyzeHeadless" }), "").unwrap();
+        s.engines.ghidra.install_dir = Some(ghidra.clone());
+
+        // A folder set as Ghidra's Java that has no java in it is a warning, not a working Java.
+        let empty = dir.path().join("empty-jdk");
+        std::fs::create_dir_all(empty.join("bin")).unwrap();
+        s.engines.ghidra.java_home = Some(empty.clone());
+        let c = engine_checks(&s, None);
+        let check = ghidra_java(&c).expect("a check once Ghidra is found");
+        assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
+        assert!(check.message.contains("has no bin/java"), "{}", check.message);
+
+        // The Java set for it.
+        let set = jdk(&dir.path().join("jdk-25"));
+        s.engines.ghidra.java_home = Some(set.clone());
+        let c = engine_checks(&s, None);
+        let check = ghidra_java(&c).unwrap();
+        assert_eq!(check.status, CheckStatus::Ok);
+        assert!(check.message.contains(&set.display().to_string()), "{}", check.message);
+        // The other Java tools run on it too, so engine:java finds it.
+        assert!(c.iter().any(|x| x.name == "engine:java" && x.status == CheckStatus::Ok), "{c:?}");
+
+        // None set: the JAVA_HOME this program has.
+        s.engines.ghidra.java_home = None;
+        let inherited = jdk(&dir.path().join("jdk-inherited"));
+        let check = ghidra_java(&engine_checks(&s, Some(&inherited))).cloned().unwrap();
+        assert_eq!(check.status, CheckStatus::Info);
+        assert!(check.message.contains("JAVA_HOME") && check.message.contains(&inherited.display().to_string()), "{}", check.message);
+
+        // JAVA_HOME_OVERRIDE in launch.properties wins over the rest, and doctor says so when it
+        // isn't the Java set for Ghidra.
+        let over = jdk(&dir.path().join("jdk-override"));
+        let props = ghidra.join("support").join("launch.properties");
+        std::fs::write(
+            &props,
+            format!(
+                "VMARGS=-Xshare:off
+JAVA_HOME_OVERRIDE={}
+",
+                over.display()
+            ),
+        )
+        .unwrap();
+        let check = ghidra_java(&engine_checks(&s, Some(&inherited))).cloned().unwrap();
+        assert_eq!(check.status, CheckStatus::Ok, "{check:?}");
+        assert!(check.message.contains(&over.display().to_string()), "{}", check.message);
+        s.engines.ghidra.java_home = Some(set.clone());
+        let check = ghidra_java(&engine_checks(&s, None)).cloned().unwrap();
+        assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
+        assert!(check.message.contains(&over.display().to_string()) && check.message.contains(&set.display().to_string()), "{}", check.message);
+        // Spaces around `=` are allowed, as in any properties file.
+        std::fs::write(&props, format!("JAVA_HOME_OVERRIDE = {}\n", over.display())).unwrap();
+        let check = ghidra_java(&engine_checks(&s, None)).cloned().unwrap();
+        assert!(check.message.contains(&over.display().to_string()), "{}", check.message);
+        // An override that names no Java is ignored, as Ghidra's launcher does.
+        std::fs::write(
+            &props,
+            "JAVA_HOME_OVERRIDE=/nowhere
+",
+        )
+        .unwrap();
+        let check = ghidra_java(&engine_checks(&s, None)).cloned().unwrap();
+        assert_eq!(check.status, CheckStatus::Ok);
+        assert!(check.message.contains(&set.display().to_string()), "{}", check.message);
+    }
 }
 
 #[cfg(all(test, unix))]

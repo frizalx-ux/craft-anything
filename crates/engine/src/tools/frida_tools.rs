@@ -36,7 +36,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "frida_devices_find",
             "Frida devices",
-            "List devices Frida can see with `frida-ls-devices` (local, usb, remote). Pass remote to query a remote frida-server; its auth is forwarded to the CLI and never returned.",
+            "List devices Frida can see with `frida-ls-devices` (local, usb, remote). Pass remote to get one entry for a remote address without contacting it, so its reachability and auth are unverified (`frida-ps -H` checks it); its auth is forwarded to the CLI and never returned.",
             "See which devices the instrumentation tool can reach.",
             Frida,
             base,
@@ -353,13 +353,12 @@ const MAX_SCRIPT_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_MESSAGES: usize = 5000;
 
 fn frida_for(ctx: &Ctx<'_>) -> Result<Frida, ToolError> {
-    let s = &ctx.session.settings;
-    let path = craft_anything_engines::locate("frida", &s.engines.tools, &s.engine_store_dir())
-        .ok_or_else(|| ToolError::new(ErrorCode::EngineMissing, "Frida isn't installed.").with_remediation(INSTALL))?;
+    let path = super::external_disasm_tools::locate_as(ctx, "frida", ErrorCode::EngineMissing).map_err(|e| {
+        let fix = format!("{} Frida comes with `pipx install frida-tools`.", e.remediation.as_deref().unwrap_or_default());
+        e.with_remediation(fix)
+    })?;
     Ok(Frida::new(path).cancel(cancel_of(ctx)))
 }
-
-const INSTALL: &str = "Install Frida (for example `pipx install frida-tools`), then set its path in Settings → Engines if it isn't on PATH.";
 
 fn cancel_of(ctx: &Ctx<'_>) -> Cancel {
     let c = ctx.cancel.clone();

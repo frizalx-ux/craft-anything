@@ -52,25 +52,28 @@ pub fn question_in(text: &str, just_ask: bool) -> Result<Option<String>, String>
     match slash::read(text) {
         Typed::Command(Command::Btw, "") => Err(tr("Type your question after /btw.")),
         Typed::Command(Command::Btw, question) => Ok(Some(question.to_string())),
+        // Not a question: the prompt box hands it to `approvals::command_in` before asking here.
+        Typed::Command(Command::Approvals, _) => Ok(None),
         Typed::Unknown(name) => Err(trf("There's no /{name} command. You can use {commands}.", &[("name", name), ("commands", &slash::names())])),
         Typed::Message => Ok(Some(text.trim()).filter(|t| just_ask && !t.is_empty()).map(str::to_string)),
     }
 }
 
-/// Everything sent in a project, oldest first: its messages as they were typed, and its questions
-/// where they were asked, as `/btw` so they stay questions when sent again.
-pub fn prompts(feed: &[FeedItem], asked: &[Asked]) -> Vec<String> {
+/// Everything sent in a project, oldest first: its messages as they were typed (with their
+/// pictures), and its questions where they were asked, as `/btw` so they stay questions when sent
+/// again.
+pub fn prompts(feed: &[FeedItem], asked: &[Asked]) -> Vec<prompt_box::Prompt> {
     let mut out = Vec::new();
     let mut asked = asked.iter().peekable();
     for (i, item) in feed.iter().enumerate() {
         while let Some(a) = asked.next_if(|a| a.after <= i) {
-            out.push(format!("/btw {}", a.question));
+            out.push(prompt_box::Prompt { text: format!("/btw {}", a.question), pictures: Vec::new() });
         }
-        if let FeedItem::User(shown) = item {
-            out.push(prompt_box::as_typed(shown).to_string());
+        if let FeedItem::User(u) = item {
+            out.push(prompt_box::Prompt { text: prompt_box::as_typed(u.text()).to_string(), pictures: u.pictures().to_vec() });
         }
     }
-    out.extend(asked.map(|a| format!("/btw {}", a.question)));
+    out.extend(asked.map(|a| prompt_box::Prompt { text: format!("/btw {}", a.question), pictures: Vec::new() }));
     out
 }
 
@@ -106,6 +109,12 @@ impl CraftApp {
                     slot.answer = Some(Ok(answer));
                     slot.reveal = true;
                 }
+                if let (Some(saved), Some(used)) = (a["builder_replacement"]["saved"].as_str(), a["builder_replacement"]["used"].as_str()) {
+                    self.toast(crate::builders::replaced_builder_notice(saved, used), false);
+                } else if let Some(notice) = a["builder_notice"].as_str() {
+                    // Compatibility with responses that predate the structured names.
+                    self.toast(notice.to_string(), false);
+                }
                 if let Some(why) = v["not_kept"].as_str() {
                     self.toast(format!("{} {why}", tr("This answer won't be there after a restart:")), true);
                 }
@@ -140,10 +149,10 @@ pub fn card(ui: &mut Ui, a: &mut Asked, glossary: bool) {
         let mut toggle = false;
         ui.horizontal(|ui| {
             let name = if a.collapsed { "Show the answer" } else { "Hide the answer" };
-            toggle |= icons::button(ui, if a.collapsed { "chevron-right" } else { "chevron-down" }, 22.0, false, name).clicked();
+            toggle |= icons::button(ui, if a.collapsed { "chevron-right" } else { "chevron-down" }, theme::ControlSize::Small, false, name).clicked();
             let (icon, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-            icons::paint(ui, icon, "circle-help", 16.0, t.icon);
-            let line = egui::Label::new(RichText::new(&a.question).strong()).sense(egui::Sense::click()).selectable(false);
+            icons::paint(ui, icon, "circle-help", theme::icon::MD, t.icon);
+            let line = egui::Label::new(RichText::new(&a.question).font(theme::semibold(theme::BODY))).sense(egui::Sense::click()).selectable(false);
             let line = if a.collapsed { line.truncate() } else { line.wrap() };
             toggle |= ui.add(line).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
         });
@@ -153,12 +162,12 @@ pub fn card(ui: &mut Ui, a: &mut Asked, glossary: bool) {
         if a.collapsed {
             return;
         }
-        ui.add_space(4.0);
+        ui.add_space(theme::space::XS);
         match &a.answer {
             None => widgets::thinking(ui),
             Some(Ok(ans)) => {
                 chat::rich_text(ui, &ans.text, glossary);
-                ui.add_space(4.0);
+                ui.add_space(theme::space::XS);
                 let from = if ans.from_session { tr("from the builder's own memory of the build") } else { tr("from the project's files") };
                 let cost = ans.cost_usd.map(|c| format!(" · ${c:.2}")).unwrap_or_default();
                 ui.label(
@@ -182,14 +191,51 @@ pub fn card(ui: &mut Ui, a: &mut Asked, glossary: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::FeedItem;
+    use crate::state::UserItem;
 
     #[test]
     fn prompts_keep_questions_where_they_were_asked() {
         let asked = |q: &str, after| Asked { question: q.into(), answer: None, after, collapsed: false, reveal: false };
-        let user = |t: &str| FeedItem::User(t.into());
+        let user = |t: &str| FeedItem::User(UserItem::Text(t.into()));
         let feed = [user("A notes app"), FeedItem::Paused, user("Make it blue\n(1 picture attached)")];
         let list = [asked("why Rust", 1), asked("where are the files", 3)];
-        assert_eq!(prompts(&feed, &list), ["A notes app", "/btw why Rust", "Make it blue", "/btw where are the files"]);
+        assert_eq!(
+            prompts(&feed, &list).iter().map(|p| p.text.as_str()).collect::<Vec<_>>(),
+            ["A notes app", "/btw why Rust", "Make it blue", "/btw where are the files"]
+        );
+    }
+
+    #[test]
+    fn a_prompt_brought_back_with_up_keeps_its_pictures() {
+        let asked = |q: &str, after| Asked { question: q.into(), answer: None, after, collapsed: false, reveal: false };
+        // The feed stores the shown text with its "(n pictures attached)" line, and the
+        // pictures travel with the same UserItem.
+        let pics = [std::path::PathBuf::from("attachments/picture-1.png")];
+        let feed = [FeedItem::User(UserItem::new("Make it blue\n(1 picture attached)".to_string(), pics.to_vec()))];
+        let list = [asked("where are the files", 1)];
+        let out = prompts(&feed, &list);
+        assert_eq!(out[0].text, "Make it blue");
+        assert_eq!(out[0].pictures, pics);
+        assert_eq!(out[1].text, "/btw where are the files");
+        assert!(out[1].pictures.is_empty());
+    }
+
+    #[test]
+    fn a_question_answered_by_a_replacement_says_so() {
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.question_done(Ok(serde_json::json!({
+            "project": "/tmp/example",
+            "question": "where?",
+            "answered": {
+                "answer": "In app.",
+                "from": "the_files",
+                "backend": "Claude",
+                "builder_notice": "The AI chosen for this project (Off) is turned off or no longer set up. Claude builds instead."
+            },
+            "not_kept": null
+        })));
+        assert!(app.state.toasts.iter().any(|(t, err)| !*err && t.contains("Off") && t.contains("Claude")), "{:?}", app.state.toasts);
     }
 
     #[test]

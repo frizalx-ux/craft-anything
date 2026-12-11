@@ -75,7 +75,10 @@ pub struct ObserveUiParams {
     /// A specific window to restrict to (on Windows, its window handle).
     #[serde(default)]
     pub window_id: Option<u64>,
-    /// Include a screenshot (PNG, base64) alongside the tree.
+    /// Include a screenshot (PNG, base64) alongside the tree. macOS 14+: captures one on-screen
+    /// window belonging to pid, restricted by window_id when supplied, at up to 2048 pixels
+    /// per side. Without window_id, captures the first matching window. Needs existing Screen
+    /// Recording permission; failures are explicit limitations and never open permission dialogs.
     #[serde(default)]
     pub screenshot: bool,
     /// Include the accessibility tree.
@@ -234,6 +237,72 @@ fn apple_calls_observe(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     }
 }
 
+/// What a breakpoint's command prints before the function's name; each such line is one hit.
+const HIT_MARK: &str = "CRAFT_HIT";
+
+/// The command file takes one command per line, so a line break in a name or argument would add a
+/// command of the caller's choosing (lldb can run Python and shell commands).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn single_line(p: &ObserveCallsParams) -> Result<(), ToolError> {
+    let bad = |s: &str| s.chars().any(char::is_control);
+    let names = p.breakpoints.iter().flat_map(|b| match b {
+        Breakpoint::Function { name, module } => vec![name.as_str(), module.as_deref().unwrap_or_default()],
+        Breakpoint::ObjcMethod { class_name, selector } => vec![class_name.as_str(), selector.as_str()],
+    });
+    let text = names.chain(p.arguments.iter().map(String::as_str)).chain([p.executable.as_str()]);
+    if text.into_iter().any(bad) {
+        return Err(ToolError::invalid("The executable, arguments and breakpoint names must not contain line breaks or other control characters."));
+    }
+    Ok(())
+}
+
+/// A failed debugger run is not an observation: lldb exits non-zero when it rejects its command
+/// file, and a run that never launched the program says nothing about what it calls (#251).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn lldb_failure(success: bool, code: Option<i32>, stderr: &str) -> Option<ToolError> {
+    if success {
+        return None;
+    }
+    let tail: String = stderr.chars().rev().take(600).collect::<Vec<_>>().into_iter().rev().collect();
+    let how = code.map_or_else(|| "was stopped by the system".to_string(), |c| format!("exited with code {c}"));
+    Some(
+        ToolError::new(ErrorCode::ProgramFailed, format!("lldb {how} before the call observation finished, so nothing was observed. {}", tail.trim()))
+            .with_remediation("Check that the program runs on its own and that lldb (Xcode's command-line tools) can debug it; a program with the hardened runtime needs `codesign` to allow debugging.")
+            .with_details(serde_json::json!({"exit_code": code, "stderr_tail": tail})),
+    )
+}
+
+/// Build an lldb Python command that sets breakpoints, runs, and prints each hit as JSON.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn lldb_script(p: &ObserveCallsParams) -> String {
+    let mut setup = String::new();
+    setup.push_str("settings set auto-confirm true\n");
+    setup.push_str(&format!("target create \"{}\"\n", p.executable.replace('"', "\\\"")));
+    for bp in &p.breakpoints {
+        match bp {
+            Breakpoint::Function { name, module } => match module {
+                Some(m) => setup.push_str(&format!("breakpoint set --name \"{name}\" --shlib \"{m}\"\n")),
+                None => setup.push_str(&format!("breakpoint set --name \"{name}\"\n")),
+            },
+            Breakpoint::ObjcMethod { class_name, selector } => {
+                setup.push_str(&format!("breakpoint set --name \"-[{class_name} {selector}]\"\n"));
+                setup.push_str(&format!("breakpoint set --name \"+[{class_name} {selector}]\"\n"));
+            }
+        }
+    }
+    // A breakpoint command on every breakpoint set above that prints the function and continues
+    // (`return False` doesn't stop). lldb wraps the text in a function whose arguments include
+    // `frame`, and a command line can't hold line breaks, so the statements are separated by `;`:
+    // a literal backslash and `n` between them was a Python `SyntaxError` that stopped lldb before
+    // it launched anything (#251).
+    let breakpoints: usize = p.breakpoints.iter().map(|b| if matches!(b, Breakpoint::ObjcMethod { .. }) { 2 } else { 1 }).sum();
+    let ids = (1..=breakpoints).map(|i| i.to_string()).collect::<Vec<_>>().join(" ");
+    setup.push_str(&format!("breakpoint command add --script-type python -o 'print(\"{HIT_MARK}\", frame.GetFunctionName()); return False' {ids}\n"));
+    let args = p.arguments.iter().map(|a| a.replace('"', "\\\"")).map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(" ");
+    setup.push_str(&format!("process launch -- {args}\n"));
+    setup
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
@@ -258,31 +327,14 @@ mod macos {
         if !exe.is_absolute() {
             return Err(ToolError::invalid("executable must be an absolute path"));
         }
-        let lldb = craft_anything_engines::locate("lldb", &ctx.session.settings.engines.tools, &ctx.session.settings.engine_store_dir()).ok_or_else(|| {
-            ToolError::new(ErrorCode::EngineMissing, "lldb was not found.")
-                .with_remediation("Install the macOS command-line developer tools (xcode-select --install).")
+        let lldb = super::super::external_disasm_tools::locate_as(ctx, "lldb", ErrorCode::EngineMissing).map_err(|e| {
+            let fix =
+                format!("{} LLDB comes with the macOS command-line developer tools (xcode-select --install).", e.remediation.as_deref().unwrap_or_default());
+            e.with_remediation(fix)
         })?;
 
-        // Build an lldb Python command that sets breakpoints, runs, and prints each hit as JSON.
-        let mut setup = String::new();
-        setup.push_str("settings set auto-confirm true\n");
-        setup.push_str(&format!("target create \"{}\"\n", p.executable.replace('"', "\\\"")));
-        for (i, bp) in p.breakpoints.iter().enumerate() {
-            match bp {
-                Breakpoint::Function { name, module } => match module {
-                    Some(m) => setup.push_str(&format!("breakpoint set --name \"{name}\" --shlib \"{m}\" --name-mask {i}\n")),
-                    None => setup.push_str(&format!("breakpoint set --name \"{name}\"\n")),
-                },
-                Breakpoint::ObjcMethod { class_name, selector } => {
-                    setup.push_str(&format!("breakpoint set --name \"-[{class_name} {selector}]\"\n"));
-                    setup.push_str(&format!("breakpoint set --name \"+[{class_name} {selector}]\"\n"));
-                }
-            }
-        }
-        // A breakpoint command that records the argument registers and continues.
-        setup.push_str("breakpoint command add --script-type python -o 'frame = bp_loc.GetThread().GetSelectedFrame() if bp_loc else None\\nprint(\"CRAFT_HIT\", frame.GetFunctionName() if frame else \"?\")\\nreturn False' 1\n");
-        let args = p.arguments.iter().map(|a| a.replace('"', "\\\"")).map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(" ");
-        setup.push_str(&format!("process launch -- {args}\n"));
+        single_line(&p)?;
+        let setup = lldb_script(&p);
 
         let root = private_root()?;
         let script_path = root.join("trace.lldb");
@@ -300,11 +352,19 @@ mod macos {
         if let Some(wd) = &p.working_directory {
             cmd = cmd.cwd(wd);
         }
-        let out = cmd.run()?;
+        let out = cmd.run();
         let _ = std::fs::remove_dir_all(&root);
+        let out = out?;
+        if let Some(e) = lldb_failure(out.success, out.code, &out.stderr_text()) {
+            return Err(e);
+        }
 
-        let hits: Vec<Value> =
-            out.stdout_text().lines().filter_map(|l| l.strip_prefix("CRAFT_HIT ").map(|f| json!({"function": f.trim()}))).take(p.max_events).collect();
+        let hits: Vec<Value> = out
+            .stdout_text()
+            .lines()
+            .filter_map(|l| l.strip_prefix(HIT_MARK).and_then(|r| r.strip_prefix(' ')).map(|f| json!({"function": f.trim()})))
+            .take(p.max_events)
+            .collect();
         let truncated = hits.len() >= p.max_events;
         let summary = format!(
             "Observed {} call(s) under lldb while running {}.",
@@ -360,6 +420,22 @@ mod macos {
         Ok(bin)
     }
 
+    /// Turn the helper's own error object into a tool error. The helper exits 0 after reporting a
+    /// refusal (such as a denied Accessibility permission), so an unchecked `nodes: []` would look
+    /// like a successful read of an empty tree (#240).
+    pub(super) fn helper_error(result: &Value) -> Option<ToolError> {
+        let message = result.get("error")?.as_str()?;
+        let reason = result.get("reason").and_then(Value::as_str).unwrap_or("helper_error");
+        let error = if reason == "accessibility_not_granted" {
+            ToolError::new(ErrorCode::NoPermission, "The app's screen was not read: this app does not have Accessibility permission.".to_string())
+                .with_remediation("Allow the app running Craft Anything in System Settings → Privacy & Security → Accessibility, then run this again.")
+        } else {
+            ToolError::new(ErrorCode::Internal, format!("The accessibility helper refused the request: {message}"))
+                .with_remediation("This is a bug in Craft Anything; report it with the details below.")
+        };
+        Some(error.with_details(json!({"reason": reason})))
+    }
+
     pub(super) fn run_helper(ctx: &mut Ctx<'_>, request: Value, duration_ms: u64) -> Result<Value, ToolError> {
         let root = private_root()?;
         let helper = build_helper(&root).inspect_err(|_| {
@@ -375,21 +451,55 @@ mod macos {
             .run_checked();
         let _ = std::fs::remove_dir_all(&root);
         let out = out?;
-        serde_json::from_slice(&out.stdout).map_err(|e| ToolError::new(ErrorCode::GarbledOutput, format!("accessibility helper output was not JSON: {e}")))
+        let result: Value = serde_json::from_slice(&out.stdout)
+            .map_err(|e| ToolError::new(ErrorCode::GarbledOutput, format!("accessibility helper output was not JSON: {e}")))?;
+        match helper_error(&result) {
+            Some(error) => Err(error),
+            None => Ok(result),
+        }
     }
 
+    /// Observe a running macOS app through the native helper and return its UI evidence.
+    /// Records the accessibility selection and reports a deliberately skipped tree in the
+    /// summary; with accessibility disabled, the helper needs no Accessibility permission.
     pub fn runtime_ui_read(ctx: &mut Ctx<'_>, p: ObserveUiParams) -> Result<ToolOutput, ToolError> {
         let pid = p.pid.ok_or_else(|| ToolError::invalid("pid is required to read a running app's UI"))?;
         let request = json!({"command": "observe", "pid": pid, "window_id": p.window_id, "screenshot": p.screenshot, "accessibility": p.accessibility, "max_nodes": p.max_nodes});
         let result = run_helper(ctx, request, 10_000)?;
         let nodes = result.get("nodes").and_then(Value::as_array).map(Vec::len).unwrap_or(0);
-        let b =
+        let summary = if p.accessibility {
+            format!("Read {nodes} accessibility node(s) from pid {pid}.")
+        } else {
+            format!("Skipped the accessibility tree for pid {pid}, as requested.")
+        };
+        let truncated = result.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+        let screenshot_limitation = if p.screenshot && result.get("screenshot").is_none() {
+            let error = result.get("screenshot_error");
+            Some(Limitation::new(
+                error.and_then(|e| e.get("code")).and_then(Value::as_str).unwrap_or("screenshot_unavailable"),
+                error
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("The requested screenshot was not captured; check the helper error and retry."),
+            ))
+        } else {
+            None
+        };
+        let mut b =
             EvidenceBuilder::new("runtime_ui_read", Subject { kind: "ui".into(), sha256: None, name: Some(format!("pid {pid}")) }, env(ctx, "accessibility"))
-                .params(json!({"pid": pid, "max_nodes": p.max_nodes, "screenshot": p.screenshot}))
+                .params(json!({"pid": pid, "window_id": p.window_id, "max_nodes": p.max_nodes, "screenshot": p.screenshot, "accessibility": p.accessibility}))
                 .result(result)
-                .summary(format!("Read {nodes} accessibility node(s) from pid {pid}."))
+                .summary(summary)
                 .confidence(Confidence::Observed)
                 .authority(Authority::OurRun);
+        if truncated {
+            b = b
+                .limitation(Limitation::new("tree_truncated", "The accessibility tree reached the node or output limit; only a prefix is included."))
+                .coverage(Coverage { status: craft_anything_evidence::CoverageStatus::Partial, ..Coverage::default() });
+        }
+        if let Some(limitation) = screenshot_limitation {
+            b = b.limitation(limitation).coverage(Coverage { status: craft_anything_evidence::CoverageStatus::Partial, ..Coverage::default() });
+        }
         Ok(ToolOutput::evidence(b.build()?))
     }
 
@@ -549,6 +659,74 @@ mod tests {
         }
     }
 
+    /// Exercise the real serializer with synthetic AX values and image data; no UI permissions.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_budgets_combined_tree_and_screenshot_output() {
+        use craft_anything_platform::process::Process;
+        use std::time::Duration;
+        let root = tempfile::tempdir().unwrap();
+        let source = include_str!("apple_runtime/native_ui_helper.swift").split("let input = FileHandle.standardInput").next().unwrap();
+        let fixture = include_str!("apple_runtime/output_budget_test.swift");
+        let src = root.path().join("budget.swift");
+        let bin = root.path().join("budget");
+        std::fs::write(&src, format!("{source}\n{fixture}")).unwrap();
+        Process::new("xcrun")
+            .args(["swiftc", "-Onone", "-module-cache-path"])
+            .arg(root.path().join("module-cache"))
+            .arg(&src)
+            .arg("-o")
+            .arg(&bin)
+            .timeout(Duration::from_secs(60))
+            .run_checked()
+            .unwrap();
+        Process::new(&bin).timeout(Duration::from_secs(30)).run_checked().unwrap();
+    }
+
+    /// Run the real Swift helper without reading app UI or requiring Accessibility permission.
+    /// Both zero and positive node limits must return an empty, non-truncated tree and evidence
+    /// that records the skipped read.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_can_skip_accessibility_without_reading_a_tree() {
+        let e = Engine::new(crate::testing::session());
+        for max_nodes in [0, 1] {
+            let output =
+                e.call("runtime_ui_read", json!({"pid": std::process::id(), "accessibility": false, "max_nodes": max_nodes}), granted()).unwrap().to_json();
+            assert_eq!(output["result"]["nodes"], json!([]), "{output}");
+            assert_eq!(output["result"]["truncated"], false, "{output}");
+            assert_eq!(output["params"]["accessibility"], false, "{output}");
+            assert!(output["result"].get("screenshot").is_none(), "{output}");
+            assert!(output["result"].get("screenshot_error").is_none(), "{output}");
+            assert!(output["summary"].as_str().unwrap().contains("Skipped the accessibility tree"), "{output}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_reports_a_requested_screenshot_that_cannot_be_captured() {
+        let e = Engine::new(crate::testing::session());
+        // This process has no windows. A deliberately impossible window id ensures the helper
+        // can never capture anything, even on a machine with Screen Recording permission.
+        let output = e
+            .call("runtime_ui_read", json!({"pid": std::process::id(), "window_id": u64::MAX, "accessibility": false, "screenshot": true}), granted())
+            .unwrap()
+            .to_json();
+        assert_eq!(output["result"]["nodes"], json!([]), "{output}");
+        assert!(output["result"].get("screenshot").is_none(), "{output}");
+        let error = &output["result"]["screenshot_error"];
+        assert!(
+            matches!(
+                error["code"].as_str(),
+                Some("screen_recording_denied" | "screenshot_window_not_found" | "screenshot_unsupported" | "screenshot_capture_failed")
+            ),
+            "{output}"
+        );
+        assert!(output["limitations"].as_array().unwrap().iter().any(|l| l["code"] == error["code"] && l["message"] == error["message"]), "{output}");
+        assert_eq!(output["coverage"]["status"], "partial", "{output}");
+        assert_eq!(output["params"]["window_id"], u64::MAX, "{output}");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn calls_validate_before_dispatch() {
@@ -558,6 +736,58 @@ mod tests {
             .call("apple_calls_observe", json!({"executable": "/bin/true", "breakpoints": [{"kind": "function", "name": "main"}], "duration_ms": 1}), granted())
             .unwrap_err();
         assert_eq!(err.code, craft_anything_evidence::ErrorCode::BadInput);
+    }
+
+    /// Exercise the real debugger with a program we own. Running this needs the macOS developer
+    /// tools and a host that permits lldb to launch a locally compiled executable.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "needs macOS developer tools and permission to launch the debugger"]
+    fn lldb_records_our_probe_and_refuses_a_non_executable() {
+        use craft_anything_evidence::ErrorCode;
+        use craft_anything_platform::process::Process;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("probe.c");
+        let executable = root.path().join("probe");
+        std::fs::write(
+            &source,
+            r#"
+                __attribute__((noinline)) static int alpha(void) { return 1; }
+                __attribute__((noinline)) static int beta(void) { return 2; }
+
+                int main(void) {
+                    int first = alpha();
+                    int second = beta();
+                    return first + second == 3 ? 0 : 1;
+                }
+            "#,
+        )
+        .unwrap();
+        Process::new("xcrun").args(["clang", "-O0", "-g"]).arg(&source).arg("-o").arg(&executable).timeout(Duration::from_secs(30)).run_checked().unwrap();
+
+        let engine = Engine::new(crate::testing::live_session());
+        let observe = |executable: &std::path::Path| {
+            engine.call(
+                "apple_calls_observe",
+                json!({
+                    "executable": executable,
+                    "breakpoints": [
+                        {"kind": "function", "name": "alpha"},
+                        {"kind": "function", "name": "beta"}
+                    ]
+                }),
+                granted(),
+            )
+        };
+        let output = observe(&executable).unwrap().to_json();
+        assert_eq!(output["result"]["hits"], json!([{"function": "alpha"}, {"function": "beta"}]), "{output}");
+        assert_eq!(output["result"]["exit_code"], 0, "{output}");
+
+        let error = observe(&source).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ProgramFailed, "{error:?}");
+        assert!(error.remediation.is_some(), "{error:?}");
     }
 
     #[cfg(windows)]
@@ -647,5 +877,104 @@ mod tests {
         let e = Engine::new(crate::testing::session());
         let err = e.call("runtime_ui_read", json!({"pid": 1}), CallOptions::new(Caller::Mcp)).unwrap_err();
         assert_eq!(err.code, craft_anything_evidence::ErrorCode::ConsentRequired);
+    }
+
+    /// #240: the helper answers a denied Accessibility permission with `{"error": …}` and exits 0,
+    /// so the empty `nodes` list must not be reported as a successful read.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_denied_accessibility_permission_is_an_error_not_an_empty_tree() {
+        use craft_anything_evidence::ErrorCode;
+        let denied = json!({
+            "error": "accessibility permission not granted",
+            "reason": "accessibility_not_granted",
+            "nodes": []
+        });
+        let err = super::macos::helper_error(&denied).expect("a denial is an error");
+        assert_eq!(err.code, ErrorCode::NoPermission);
+        assert_eq!(err.details.as_ref().unwrap()["reason"], "accessibility_not_granted");
+        assert!(err.message.contains("was not read"), "{}", err.message);
+        assert!(err.remediation.as_deref().is_some_and(|r| r.contains("Accessibility")), "{err:?}");
+        // An empty tree the helper really read stays a successful result.
+        assert!(super::macos::helper_error(&json!({"nodes": [], "truncated": false})).is_none());
+        // Any other refusal is still an error, not an empty tree.
+        let err = super::macos::helper_error(&json!({"error": "unknown command"})).expect("a refusal is an error");
+        assert_eq!(err.code, ErrorCode::Internal);
+    }
+
+    /// #251: the callback had a literal backslash and `n` between its Python statements, which lldb
+    /// rejected before it launched anything; and only breakpoint 1 got it.
+    #[test]
+    fn the_breakpoint_callback_is_one_valid_line_and_covers_every_breakpoint() {
+        use super::{Breakpoint, ObserveCallsParams, lldb_script};
+        let p = ObserveCallsParams {
+            executable: "/tmp/probe".into(),
+            arguments: Vec::new(),
+            working_directory: None,
+            breakpoints: vec![
+                Breakpoint::Function { name: "alpha".into(), module: None },
+                Breakpoint::ObjcMethod { class_name: "NSApplication".into(), selector: "run".into() },
+            ],
+            duration_ms: 10_000,
+            max_events: 100,
+        };
+        let script = lldb_script(&p);
+        let callback = script.lines().find(|l| l.starts_with("breakpoint command add")).unwrap();
+        assert!(!callback.contains("\\n"), "no literal backslash-n: {callback}");
+        assert!(callback.contains("print(\"CRAFT_HIT\", frame.GetFunctionName()); return False' 1 2 3"), "alpha plus both Objective-C forms: {callback}");
+        // The command comes after every breakpoint it names and before the launch.
+        let at = |needle: &str| script.find(needle).unwrap();
+        assert!(
+            at("breakpoint set --name \"+[NSApplication run]\"") < at("breakpoint command add") && at("breakpoint command add") < at("process launch"),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn a_failed_debugger_run_is_an_error_not_zero_calls() {
+        use super::lldb_failure;
+        assert!(lldb_failure(true, Some(0), "").is_none());
+        let e = lldb_failure(false, Some(1), "SyntaxError('unexpected character after line continuation character')").unwrap();
+        assert_eq!(e.code, craft_anything_evidence::ErrorCode::ProgramFailed);
+        assert!(e.message.contains("exited with code 1") && e.message.contains("SyntaxError") && e.message.contains("nothing was observed"), "{}", e.message);
+        assert!(lldb_failure(false, None, "").unwrap().message.contains("stopped by the system"));
+    }
+
+    /// A line break in a name or argument would add a command to the command file.
+    #[test]
+    fn names_and_arguments_cannot_add_debugger_commands() {
+        use super::{Breakpoint, ObserveCallsParams, single_line};
+        let with = |name: &str, arg: &str| ObserveCallsParams {
+            executable: "/tmp/probe".into(),
+            arguments: vec![arg.into()],
+            working_directory: None,
+            breakpoints: vec![Breakpoint::Function { name: name.into(), module: None }],
+            duration_ms: 1000,
+            max_events: 1,
+        };
+        assert!(single_line(&with("alpha", "--flag")).is_ok());
+        assert!(single_line(&with("alpha\nscript import os", "x")).is_err());
+        assert!(single_line(&with("alpha", "x\r\nquit")).is_err());
+    }
+
+    #[test]
+    fn module_filtered_function_breakpoints_omit_unsupported_name_mask() {
+        use super::{Breakpoint, ObserveCallsParams, lldb_script};
+        let p = ObserveCallsParams {
+            executable: "/tmp/probe".into(),
+            arguments: vec!["--flag".into()],
+            working_directory: None,
+            breakpoints: vec![
+                Breakpoint::Function { name: "alpha".into(), module: Some("probe".into()) },
+                Breakpoint::Function { name: "beta".into(), module: None },
+                Breakpoint::ObjcMethod { class_name: "NSApplication".into(), selector: "run".into() },
+            ],
+            duration_ms: 10_000,
+            max_events: 100,
+        };
+        let script = lldb_script(&p);
+        assert!(script.contains("breakpoint set --name \"alpha\" --shlib \"probe\"\n"), "{script}");
+        assert!(!script.contains("--name-mask"), "{script}");
+        assert!(script.contains("breakpoint set --name \"beta\"\n"), "{script}");
     }
 }

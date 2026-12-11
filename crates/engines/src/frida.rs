@@ -159,16 +159,21 @@ impl Frida {
 
     /// `frida-ls-devices`, parsed.
     pub fn list_devices(&self, selector: Option<&Selector>) -> Result<Vec<FridaDevice>, ToolError> {
-        let prog = self.sibling("frida-ls-devices");
-        let mut args: Vec<OsString> = Vec::new();
-        if let Some(sel) = selector {
-            // Only a remote selector affects device listing; a device_id would be meaningless here.
-            if let Some(r) = &sel.remote {
-                validate_address(&r.address)?;
-                args.push(OsStr::new("-H").into());
-                args.push(OsStr::new(&r.address).into());
-            }
+        // frida-ls-devices has no -H flag, so a remote address can't be listed with it; report the
+        // remote as a single device instead, the way frida-ps/frida take -H. The entry is made up
+        // from the address: nothing is contacted here, so a typo still "finds" a device.
+        if let Some(sel) = selector
+            && let Some(r) = &sel.remote
+        {
+            validate_address(&r.address)?;
+            return Ok(vec![FridaDevice {
+                device_id: r.address.clone(),
+                kind: "remote".into(),
+                name: format!("Remote ({}) (not contacted; frida-ps -H checks it)", r.address),
+            }]);
         }
+        let prog = self.sibling("frida-ls-devices");
+        let args: Vec<OsString> = Vec::new();
         // On Windows this tool crashes without a real console, then hangs instead of exiting.
         #[cfg(windows)]
         {
@@ -256,7 +261,7 @@ const INSTALL: &str = "Install Frida (for example `pipx install frida-tools`), o
 
 fn cli_failed(what: &str, out: &Output) -> ToolError {
     let tail = {
-        let s = out.stderr_text();
+        let s = out.stderr_end_text();
         let n = s.chars().count();
         s.chars().skip(n.saturating_sub(1500)).collect::<String>()
     };
@@ -281,7 +286,7 @@ pub struct FridaDevice {
 pub fn parse_devices(text: &str) -> Vec<FridaDevice> {
     let mut out = Vec::new();
     for line in text.lines().take(MAX_LINES) {
-        let line = line.get(..MAX_LINE.min(line.len())).unwrap_or(line);
+        let line = crate::capped_line(line, MAX_LINE);
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with("----") {
             continue;
@@ -314,7 +319,7 @@ pub struct FridaProcess {
 pub fn parse_processes(text: &str) -> Vec<FridaProcess> {
     let mut out = Vec::new();
     for line in text.lines().take(MAX_LINES) {
-        let line = line.get(..MAX_LINE.min(line.len())).unwrap_or(line);
+        let line = crate::capped_line(line, MAX_LINE);
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with("----") {
             continue;
@@ -336,6 +341,19 @@ pub fn parse_processes(text: &str) -> Vec<FridaProcess> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1095 follow-up: a device name with a multibyte character at the boundary is cut, not kept
+    /// whole.
+    #[test]
+    fn a_multibyte_character_at_the_cap_does_not_keep_the_whole_device_name() {
+        let prefix = "usb  usb  ";
+        let mut line = format!("{prefix}{}", "n".repeat(MAX_LINE - prefix.len() - 1));
+        line.push('é');
+        line.push_str(&"x".repeat(64));
+        let d = parse_devices(&format!("{line}\n"));
+        assert_eq!(d.len(), 1);
+        assert!(d[0].name.len() < MAX_LINE, "the line cap is kept: {}", d[0].name.len());
+    }
 
     #[test]
     fn selector_requires_exactly_one() {
@@ -412,6 +430,33 @@ mod tests {
         let processes = Frida::new(frida).list_processes(&selector).unwrap();
         assert_eq!(processes.len(), 1, "{processes:?}");
         assert_eq!(processes[0].pid, 12);
+    }
+
+    #[test]
+    fn a_remote_selector_lists_one_uncontacted_device() {
+        // The remote branch answers from the address alone: a path that cannot run proves no
+        // program is started.
+        let frida = Frida::new("/nonexistent/definitely/not/frida");
+        let selector = Selector {
+            device_id: None,
+            remote: Some(Remote { address: "10.0.0.5:27042".into(), token: None, certificate: None, origin: None, keepalive_interval: None }),
+        };
+        let devices = frida.list_devices(Some(&selector)).unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].kind, "remote");
+        assert_eq!(devices[0].device_id, "10.0.0.5:27042");
+        assert!(devices[0].name.contains("not contacted"));
+    }
+
+    #[test]
+    fn an_invalid_remote_address_is_refused() {
+        let frida = Frida::new("/nonexistent/definitely/not/frida");
+        let selector = Selector {
+            device_id: None,
+            remote: Some(Remote { address: "not an address!".into(), token: None, certificate: None, origin: None, keepalive_interval: None }),
+        };
+        let err = frida.list_devices(Some(&selector)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadInput);
     }
 
     #[test]

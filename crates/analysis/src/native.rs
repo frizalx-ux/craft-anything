@@ -50,9 +50,119 @@ fn program_limitations(prog: &Program) -> Vec<Limitation> {
 // ---------------------------------------------------------------------------------------------
 // Triage
 
+/// What a file kept beside a desktop Flutter program is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlutterRole {
+    /// The `flutter_assets` folder.
+    Assets,
+    /// The app's compiled Dart code (the Dart AOT snapshot: `app.so`, `libapp.so`, `App`).
+    DartCode,
+    /// The Flutter engine library.
+    Engine,
+}
+
+impl FlutterRole {
+    fn id(self) -> &'static str {
+        match self {
+            FlutterRole::Assets => "assets",
+            FlutterRole::DartCode => "dart_code",
+            FlutterRole::Engine => "engine",
+        }
+    }
+}
+
+/// A file a desktop Flutter build keeps at a fixed place beside its program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlutterFile {
+    /// Relative to the program's folder, `/`-separated.
+    pub path: &'static str,
+    pub role: FlutterRole,
+    /// A folder rather than a file.
+    pub dir: bool,
+}
+
+const fn ff(path: &'static str, role: FlutterRole, dir: bool) -> FlutterFile {
+    FlutterFile { path, role, dir }
+}
+
+const FLUTTER_WINDOWS: [FlutterFile; 3] = [
+    ff("data/app.so", FlutterRole::DartCode, false),
+    ff("data/flutter_assets", FlutterRole::Assets, true),
+    ff("flutter_windows.dll", FlutterRole::Engine, false),
+];
+const FLUTTER_LINUX: [FlutterFile; 3] = [
+    ff("lib/libapp.so", FlutterRole::DartCode, false),
+    ff("data/flutter_assets", FlutterRole::Assets, true),
+    ff("lib/libflutter_linux_gtk.so", FlutterRole::Engine, false),
+];
+// A Mac program sits in App.app/Contents/MacOS; the frameworks are in Contents/Frameworks.
+const FLUTTER_MAC: [FlutterFile; 3] = [
+    ff("../Frameworks/App.framework/App", FlutterRole::DartCode, false),
+    ff("../Frameworks/App.framework/Resources/flutter_assets", FlutterRole::Assets, true),
+    ff("../Frameworks/FlutterMacOS.framework", FlutterRole::Engine, true),
+];
+
+/// Where a desktop Flutter build of this format keeps its Dart code, assets and engine, for the
+/// caller (which does the file-system checks) to look for beside the program.
+pub fn flutter_files_beside(format: Format) -> &'static [FlutterFile] {
+    match format {
+        Format::Pe => &FLUTTER_WINDOWS,
+        Format::Elf => &FLUTTER_LINUX,
+        Format::MachO => &FLUTTER_MAC,
+        _ => &[],
+    }
+}
+
+/// [`triage`] for a program whose folder was looked at: `beside` lists the
+/// [`flutter_files_beside`] entries that exist, each with the path to show for it.
+pub fn triage_beside(bin: &Binary, data: &[u8], file_name: &str, beside: &[(FlutterFile, String)]) -> Report {
+    let mut hints = detect(bin, data);
+    if !beside.is_empty() {
+        let files = beside.iter().map(|(f, _)| f.path).collect::<Vec<_>>().join(", ");
+        let seen = format!("a Flutter build's files beside the program ({files})");
+        match hints.iter_mut().find(|h| h.id == "flutter") {
+            Some(h) => {
+                h.strength = "strong";
+                h.evidence = format!("{}; {seen}", h.evidence);
+            }
+            None => hints.push(Hint { id: "flutter", category: "framework", label: "Flutter (Dart)".into(), strength: "strong", evidence: seen }),
+        }
+    }
+    let dart = beside.iter().find(|(f, _)| f.role == FlutterRole::DartCode).map(|(_, p)| p.as_str());
+    let mut r = triage_hints(bin, data, file_name, &hints, dart);
+    let Some(flutter) = hints.iter().find(|h| h.id == "flutter") else {
+        return r;
+    };
+    let where_dart = match bin.format {
+        Format::Pe => "data\\app.so beside the program",
+        Format::Elf => "lib/libapp.so beside the program",
+        Format::MachO => "Contents/Frameworks/App.framework/App",
+        _ => "a separate library (libapp.so)",
+    };
+    let sentence = match &dart {
+        Some(p) => format!(" Its own code is compiled Dart (a Dart AOT snapshot) in {p}, not in this file: analyse that file."),
+        None => format!(" A Flutter app keeps its own code as compiled Dart (a Dart AOT snapshot) in a separate file, usually {where_dart}."),
+    };
+    r.summary.push_str(&sentence);
+    r.result["plain_english"] = json!(r.summary);
+    r.result["flutter"] = json!({
+        "confidence": if flutter.strength == "strong" { Confidence::Observed } else { Confidence::Inferred },
+        "evidence": flutter.evidence,
+        "dart_code": dart,
+        "files": beside.iter().map(|(f, p)| json!({"role": f.role.id(), "path": p})).collect::<Vec<_>>(),
+    });
+    if let Some(path) = dart {
+        r.locations.push(Location::new("path", path).with_label("compiled Dart code (Dart AOT snapshot)"));
+    }
+    r
+}
+
 /// A plain-English description of what a native binary is, plus where to go next.
 pub fn triage(bin: &Binary, data: &[u8], file_name: &str) -> Report {
-    let hints = detect(bin, data);
+    triage_beside(bin, data, file_name, &[])
+}
+
+fn triage_hints(bin: &Binary, data: &[u8], file_name: &str, hints: &[Hint], dart_path: Option<&str>) -> Report {
     let os = match bin.format {
         Format::Elf => {
             if bin.libraries.iter().any(|l| l.contains("liblog.so") || l.contains("libandroid")) {
@@ -132,9 +242,15 @@ pub fn triage(bin: &Binary, data: &[u8], file_name: &str) -> Report {
         toolsets.push("javascript");
         tools.insert(0, ("js_app_map", "the app's logic is JavaScript inside resources/app.asar, not in this file"));
     }
-    if has("flutter") {
-        toolsets.push("android");
-        tools.insert(0, ("android_flutter_identify", "Flutter apps keep their Dart code in a snapshot (libapp.so)"));
+    if has("flutter") && dart_path.is_none() {
+        if matches!(os, "Windows" | "Mac") || (os == "Linux" && bin.kind == "executable") {
+            toolsets.push("formats");
+            tools
+                .insert(0, ("app_folder_explain", "pass the absolute path of the install folder or macOS app bundle to inspect its Flutter engine and assets"));
+        } else {
+            toolsets.push("android");
+            tools.insert(0, ("android_flutter_identify", "Flutter apps keep their Dart code in a snapshot (libapp.so)"));
+        }
     }
     if bin.format == Format::MachO || has("objc") || has("swift") {
         toolsets.push("apple");
@@ -158,9 +274,22 @@ pub fn triage(bin: &Binary, data: &[u8], file_name: &str) -> Report {
     if !packers.is_empty() {
         tools.insert(0, ("core_overview_show", "check section entropy; packed code must be unpacked (run in a sandbox) before static analysis helps"));
     }
-    toolsets.dedup();
+    let mut next = Vec::new();
     let mut seen = BTreeSet::new();
-    let next: Vec<Value> = tools.into_iter().filter(|(t, _)| seen.insert(*t)).map(|(t, why)| json!({"tool": t, "why": why})).collect();
+    if let Some(path) = dart_path {
+        // The macOS App framework is Mach-O. The Dart snapshot reader accepts ELF libraries.
+        let (set, tool, why) = if bin.format == Format::MachO {
+            ("apple", "apple_macho_show", "inspect the Mach-O framework containing the app's compiled Dart code")
+        } else {
+            ("android", "android_dart_snapshot_show", "the app's own code is this Dart AOT snapshot: its packages and names")
+        };
+        toolsets.push(set);
+        seen.insert(tool);
+        next.push(json!({"tool": tool, "args": {"path": path}, "why": why}));
+    }
+    next.extend(tools.into_iter().filter(|(t, _)| seen.insert(*t)).map(|(t, why)| json!({"tool": t, "why": why})));
+    let mut seen_sets = BTreeSet::new();
+    toolsets.retain(|set| seen_sets.insert(*set));
     let result = json!({
         "plain_english": plain,
         "format": bin.format,
@@ -287,7 +416,7 @@ pub fn function_info(prog: &Program, f: &Function, names: Names<'_>) -> Value {
 fn strings_used(prog: &Program, f: &Function) -> Vec<Value> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
-    for (from, xs) in prog.xrefs_from.range(f.entry..f.end.max(f.entry + 1)) {
+    for (from, xs) in f.address_bounds().into_iter().flat_map(|range| prog.xrefs_from.range(range)) {
         if !f.contains(*from) {
             continue;
         }
@@ -305,7 +434,7 @@ fn strings_used(prog: &Program, f: &Function) -> Vec<Value> {
 fn refs(prog: &Program, f: &Function, names: Names<'_>, outgoing: bool) -> Vec<Value> {
     let mut out = Vec::new();
     if outgoing {
-        for (from, xs) in prog.xrefs_from.range(f.entry..f.end.max(f.entry + 1)) {
+        for (from, xs) in f.address_bounds().into_iter().flat_map(|range| prog.xrefs_from.range(range)) {
             if !f.contains(*from) {
                 continue;
             }
@@ -498,16 +627,25 @@ fn neighbours(prog: &Program, entry: u64, forward: bool) -> Vec<(u64, Option<u64
     }
 }
 
+/// Most call edges one call graph lists. A function can have a huge number of call sites, so the
+/// node limit alone doesn't bound the report.
+pub const MAX_CALL_GRAPH_EDGES: usize = 50_000;
+
 /// Callers or callees by depth, bounded.
 pub fn call_graph(prog: &Program, start: u64, forward: bool, max_depth: usize, max_nodes: usize, names: Names<'_>) -> Report {
+    call_graph_capped(prog, start, forward, max_depth, max_nodes, MAX_CALL_GRAPH_EDGES, names)
+}
+
+fn call_graph_capped(prog: &Program, start: u64, forward: bool, max_depth: usize, max_nodes: usize, max_edges: usize, names: Names<'_>) -> Report {
     let mut levels: BTreeMap<usize, Vec<Value>> = BTreeMap::new();
     let mut edges = Vec::new();
     let mut seen: BTreeSet<u64> = BTreeSet::from([start]);
     let mut seen_imports: BTreeSet<String> = BTreeSet::new();
     let mut q = VecDeque::from([(start, 0usize)]);
     let mut truncated = false;
+    let mut edges_capped = false;
     let mut limitations = Vec::new();
-    while let Some((cur, d)) = q.pop_front() {
+    'walk: while let Some((cur, d)) = q.pop_front() {
         if d >= max_depth {
             if !neighbours(prog, cur, forward).is_empty() {
                 truncated = true;
@@ -515,6 +653,10 @@ pub fn call_graph(prog: &Program, start: u64, forward: bool, max_depth: usize, m
             continue;
         }
         for (site, n, label) in neighbours(prog, cur, forward) {
+            if edges.len() >= max_edges {
+                edges_capped = true;
+                break 'walk;
+            }
             let (from, to) = if forward { (cur, n) } else { (n.unwrap_or(0), Some(cur)) };
             edges.push(json!({"site": hex(site), "from": hex(from), "to": to.map(hex), "to_import": if n.is_none() { Some(label.clone()) } else { None }}));
             match n {
@@ -536,9 +678,14 @@ pub fn call_graph(prog: &Program, start: u64, forward: bool, max_depth: usize, m
             }
         }
     }
+    // Both can apply: the walk may have hit the depth or function limit before the edge limit.
     if truncated {
         limitations.push(Limitation::new("truncated", format!("stopped at depth {max_depth} or {max_nodes} functions")));
     }
+    if edges_capped {
+        limitations.push(Limitation::new("truncated", format!("stopped after {max_edges} call edges")));
+    }
+    let truncated = truncated || edges_capped;
     limitations.push(Limitation::new("direct_calls_only", "only statically resolved calls are followed; calls through pointers are not"));
     let total: usize = levels.values().map(Vec::len).sum();
     let result = json!({
@@ -686,29 +833,35 @@ pub fn feature_paths(prog: &Program, query: &str, case_sensitive: bool, names: N
     const CAP: usize = 200;
     let mut strings = Vec::new();
     let mut containing: BTreeMap<u64, Vec<String>> = BTreeMap::new();
-    for s in prog.strings.iter().filter(|s| matches(&s.text, query, case_sensitive)).take(CAP) {
-        let users: Vec<Value> = prog
-            .xrefs_to
-            .get(&s.addr)
-            .map(|xs| {
-                xs.iter()
-                    .take(64)
-                    .map(|x| {
-                        let f = prog.function_containing(x.from);
-                        if let Some(f) = f {
-                            containing.entry(f.entry).or_default().push(format!("uses string \"{}\"", s.text.chars().take(60).collect::<String>()));
-                        }
-                        json!({"from": hex(x.from), "kind": x.kind, "function": f.map(|f| fname(prog, names, f.entry))})
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        strings.push(json!({"address": hex(s.addr), "text": s.text, "references": users}));
+    let mut matching_strings = 0;
+    for s in prog.strings.iter().filter(|s| matches(&s.text, query, case_sensitive)) {
+        matching_strings += 1;
+        if strings.len() < CAP {
+            let users: Vec<Value> = prog
+                .xrefs_to
+                .get(&s.addr)
+                .map(|xs| {
+                    xs.iter()
+                        .take(64)
+                        .map(|x| {
+                            let f = prog.function_containing(x.from);
+                            if let Some(f) = f {
+                                containing.entry(f.entry).or_default().push(format!("uses string \"{}\"", s.text.chars().take(60).collect::<String>()));
+                            }
+                            json!({"from": hex(x.from), "kind": x.kind, "function": f.map(|f| fname(prog, names, f.entry))})
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            strings.push(json!({"address": hex(s.addr), "text": s.text, "references": users}));
+        }
     }
     let mut procs = Vec::new();
+    let mut matching_functions = 0;
     for f in prog.functions.values() {
         let n = fname(prog, names, f.entry);
         if matches(&n, query, case_sensitive) {
+            matching_functions += 1;
             containing.entry(f.entry).or_default().push("name matches".into());
             if procs.len() < CAP {
                 procs.push(json!({"address": hex(f.entry), "name": n}));
@@ -716,37 +869,45 @@ pub fn feature_paths(prog: &Program, query: &str, case_sensitive: bool, names: N
         }
     }
     let mut imports = Vec::new();
-    for (slot, s) in prog.import_slots.iter().filter(|(_, s)| matches(&s.name, query, case_sensitive)).take(CAP) {
-        let users: Vec<Value> = prog
-            .xrefs_to
-            .get(slot)
-            .map(|xs| {
-                xs.iter()
-                    .take(64)
-                    .filter_map(|x| prog.function_containing(x.from))
-                    .map(|f| json!({"function": fname(prog, names, f.entry), "address": hex(f.entry)}))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for u in &users {
-            if let Some(a) = u["address"].as_str().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
-                containing.entry(a).or_default().push(format!("calls {}", s.name));
+    let mut matching_imports = 0;
+    for (slot, s) in prog.import_slots.iter().filter(|(_, s)| matches(&s.name, query, case_sensitive)) {
+        matching_imports += 1;
+        if imports.len() < CAP {
+            let users: Vec<Value> = prog
+                .xrefs_to
+                .get(slot)
+                .map(|xs| {
+                    xs.iter()
+                        .take(64)
+                        .filter_map(|x| prog.function_containing(x.from))
+                        .map(|f| json!({"function": fname(prog, names, f.entry), "address": hex(f.entry)}))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for u in &users {
+                if let Some(a) = u["address"].as_str().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
+                    containing.entry(a).or_default().push(format!("calls {}", s.name));
+                }
             }
+            imports.push(json!({"slot": hex(*slot), "name": s.name, "library": s.library, "used_by": users}));
         }
-        imports.push(json!({"slot": hex(*slot), "name": s.name, "library": s.library, "used_by": users}));
     }
     let funcs: Vec<Value> = containing.iter().take(CAP).map(|(a, why)| json!({"address": hex(*a), "name": fname(prog, names, *a), "why": why})).collect();
     let summary = format!(
         "\"{query}\": {} matching strings, {} matching function names, {} matching imports; {} functions involved.",
-        strings.len(),
-        procs.len(),
-        imports.len(),
+        matching_strings,
+        matching_functions,
+        matching_imports,
         containing.len()
     );
     let locations: Vec<Location> = containing.keys().take(50).map(|a| Location::address(*a)).collect();
-    let result = json!({"query": query, "case_sensitive": case_sensitive, "strings": strings, "function_names": procs, "imports": imports, "functions": funcs});
+    let truncated = matching_strings > CAP || matching_functions > CAP || matching_imports > CAP || containing.len() > CAP;
+    let result = json!({"query": query, "case_sensitive": case_sensitive, "strings": strings, "function_names": procs, "imports": imports, "functions": funcs, "truncated": truncated});
     let mut r = Report::new(result, summary, Confidence::Derived);
     r.locations = locations;
+    if truncated {
+        r = r.limit("truncated", format!("results capped at {CAP} entries per category"));
+    }
     if containing.is_empty() {
         r = r.limit("no_match", "nothing matched; the text may be built at run time, encrypted, or come from a resource file (absence is not proof)");
     }
@@ -1108,7 +1269,8 @@ mod tests {
         assert_eq!(plain.result["stripped"], true);
 
         let mut go = elf.clone();
-        go.extend_from_slice(b"\xff Go buildinf:\x08\x02go1.22.3\0");
+        go.resize(go.len().next_multiple_of(16), 0);
+        go.extend_from_slice(&tk::formats::go_buildinfo_inline("go1.22.3", ""));
         let t = triage(&bin, &go, "g");
         assert!(!t.summary.contains("(stripped)"), "{}", t.summary);
         assert!(t.summary.contains("pclntab"), "{}", t.summary);
@@ -1123,6 +1285,47 @@ mod tests {
     }
 
     #[test]
+    fn triage_names_a_desktop_flutter_build_and_its_dart_code() {
+        // #2227: the engine import or the files beside the program are observed; text alone is
+        // inferred; a plain program says nothing about Flutter.
+        let pe = tk::flutter::flutter_windows_exe();
+        let bin = craft_anything_formats::parse_binary(&pe).unwrap();
+        let t = triage(&bin, &pe, "localsend_app.exe");
+        assert_eq!(t.result["flutter"]["confidence"], "observed", "{}", t.result);
+        assert_eq!(t.result["flutter"]["dart_code"], Value::Null);
+        assert!(t.summary.contains("Flutter") && t.summary.contains("data\\app.so"), "{}", t.summary);
+
+        let text = tk::flutter::pe_mentioning_flutter();
+        let bin = craft_anything_formats::parse_binary(&text).unwrap();
+        let t = triage(&bin, &text, "app.exe");
+        assert_eq!(t.result["flutter"]["confidence"], "inferred", "{}", t.result);
+        assert_eq!(t.confidence, Confidence::Inferred);
+
+        let dart = r"C:\Apps\LocalSend\data\app.so".to_string();
+        let beside: Vec<(FlutterFile, String)> = flutter_files_beside(Format::Pe)
+            .iter()
+            .filter(|f| f.role != FlutterRole::Engine)
+            .map(|f| (*f, if f.role == FlutterRole::DartCode { dart.clone() } else { r"C:\Apps\LocalSend\data\flutter_assets".into() }))
+            .collect();
+        let t = triage_beside(&bin, &text, "app.exe", &beside);
+        assert_eq!(t.result["flutter"]["confidence"], "observed", "{}", t.result);
+        assert_eq!(t.result["flutter"]["dart_code"], dart.as_str());
+        assert_eq!(t.result["flutter"]["files"].as_array().unwrap().len(), 2);
+        assert_eq!(t.result["next_steps"][0]["tool"], "android_dart_snapshot_show");
+        assert_eq!(t.result["next_steps"][0]["args"]["path"], dart.as_str());
+        assert!(t.summary.contains(&dart) && t.result["plain_english"] == t.summary.as_str(), "{}", t.summary);
+        assert!(t.locations.iter().any(|l| l.kind == "path" && l.value == dart));
+
+        // The layout alone, with nothing in the program, still names Flutter.
+        let plain = tk::pe64();
+        let bin = craft_anything_formats::parse_binary(&plain).unwrap();
+        assert!(triage(&bin, &plain, "craft.exe").result.get("flutter").is_none());
+        let t = triage_beside(&bin, &plain, "craft.exe", &beside);
+        assert_eq!(t.result["flutter"]["confidence"], "observed", "{}", t.result);
+        assert!(t.result["toolchain_hints"].as_array().unwrap().iter().any(|h| h["id"] == "flutter" && h["strength"] == "strong"));
+    }
+
+    #[test]
     fn triage_calls_an_anycpu_assembly_any_cpu_not_32_bit() {
         let data = tk::managed::managed_assembly(1);
         let bin = craft_anything_formats::parse_binary(&data).unwrap();
@@ -1130,6 +1333,34 @@ mod tests {
         let t = triage(&bin, &data, "Sample.dll");
         assert_eq!(t.result["dotnet_arch"], "anycpu");
         assert!(t.summary.contains("any CPU") && !t.summary.contains("32-bit"), "{}", t.summary);
+    }
+
+    #[test]
+    fn flutter_next_steps_accept_the_desktop_app_or_its_snapshot() {
+        let linux = tk::elf64(tk::ElfArch::X86_64, false).0;
+        for (data, engine, reader, set) in [
+            (tk::flutter::flutter_windows_exe(), "flutter_windows.dll", "android_dart_snapshot_show", "android"),
+            (linux, "libflutter_linux_gtk.so", "android_dart_snapshot_show", "android"),
+            (tk::macho64(), "@rpath/FlutterMacOS.framework/FlutterMacOS", "apple_macho_show", "apple"),
+        ] {
+            let mut bin = craft_anything_formats::parse_binary(&data).unwrap();
+            bin.libraries.push(engine.into());
+            let report = triage(&bin, &data, "runner");
+            assert_eq!(report.result["next_steps"][0]["tool"], "app_folder_explain");
+            assert!(report.result["recommended_toolsets"].as_array().unwrap().iter().any(|s| s == "formats"));
+
+            let file = flutter_files_beside(bin.format).iter().find(|f| f.role == FlutterRole::DartCode).unwrap();
+            let report = triage_beside(&bin, &data, "runner", &[(*file, file.path.into())]);
+            let step = &report.result["next_steps"][0];
+            assert_eq!(step["tool"], reader);
+            assert_eq!(step["args"]["path"], file.path);
+            assert!(report.result["recommended_toolsets"].as_array().unwrap().iter().any(|s| s == set));
+            assert!(!report.result["next_steps"].as_array().unwrap().iter().any(|s| s["tool"] == "android_flutter_identify"));
+        }
+
+        let data = tk::flutter::libapp_so(tk::flutter::SymbolTable::Sections);
+        let bin = craft_anything_formats::parse_binary(&data).unwrap();
+        assert_eq!(triage(&bin, &data, "libapp.so").result["next_steps"][0]["tool"], "android_flutter_identify");
     }
 
     #[test]
@@ -1160,6 +1391,15 @@ mod tests {
         assert_eq!(d.result["referenced_strings"][0]["text"], tk::HELLO);
         let g = call_graph(&p, main.entry, true, 3, 100, &none);
         assert!(g.result["levels"]["1"].as_array().unwrap().len() >= 3);
+        // The edge budget stops the walk, however many call sites a function has.
+        let capped = call_graph_capped(&p, main.entry, true, 3, 100, 1, &none);
+        assert_eq!(capped.result["edges"].as_array().unwrap().len(), 1);
+        assert_eq!(capped.result["truncated"], true);
+        assert!(capped.limitations.iter().any(|l| l.message.contains("1 call edges")));
+        // When the function limit was hit first, both reasons are reported.
+        let both = call_graph_capped(&p, main.entry, true, 3, 1, 2, &none);
+        let msgs: Vec<&str> = both.limitations.iter().map(|l| l.message.as_str()).collect();
+        assert!(msgs.iter().any(|m| m.contains("1 functions")) && msgs.iter().any(|m| m.contains("2 call edges")), "{msgs:?}");
         let helper = p.function_by_name("helper").unwrap();
         let path = call_path(&p, main.entry, Some(Goal::Function(helper.entry)), true, &none);
         assert_eq!(path.result["goal_result"], "reached");
@@ -1211,5 +1451,22 @@ mod tests {
         assert_eq!(s.result["symbols_examined"], 4);
         let t = triage(&img.bin, &img.data, "app");
         assert!(t.result["recommended_toolsets"].as_array().unwrap().iter().any(|x| x == "apple"));
+    }
+
+    /// #351: feature_paths reports actual matching function count beyond CAP and records truncated limitation.
+    #[test]
+    fn feature_paths_reports_accurate_matching_function_count_beyond_cap() {
+        let names: Vec<String> = (0..205).map(|i| format!("beacon_{i:03}")).collect();
+        let funcs: Vec<(&str, Vec<u8>)> = names.iter().map(|s| (s.as_str(), vec![0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3])).collect();
+        let bytes = tk::program_facts::elf_with_functions(&funcs);
+        let (_, p) = setup(bytes);
+        let none = |_: u64| None;
+        let r = feature_paths(&p, "beacon_", false, &none);
+        assert_eq!(r.result["function_names"].as_array().unwrap().len(), 200, "capped at 200");
+        assert_eq!(r.result["functions"].as_array().unwrap().len(), 200, "capped at 200");
+        assert_eq!(r.result["truncated"], true);
+        assert!(r.summary.contains("205 matching function names"), "summary must report actual count: {}", r.summary);
+        assert!(r.summary.contains("205 functions involved"), "summary must report actual involved count: {}", r.summary);
+        assert!(r.limitations.iter().any(|l| l.code == "truncated"), "must include truncated limitation");
     }
 }

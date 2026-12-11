@@ -13,7 +13,7 @@
 //! which reports exactly that) returns a clear `EngineMissing`; when the device is missing or
 //! unauthorised they return `NotFound` / `NoPermission`. Nothing ever hangs.
 
-use super::artifact_tools::create_absent_dir;
+use super::artifact_tools::{UnlessWritten, create_absent_dir};
 use super::native_common::spec;
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_engines::adb::{self, Adb, Device};
@@ -521,11 +521,7 @@ struct ActivityParams {
 
 /// Build an adb handle for the active settings, wiring cancellation and progress-friendly deadlines.
 fn adb_for(ctx: &Ctx<'_>) -> Result<Adb, ToolError> {
-    let s = &ctx.session.settings;
-    let path = craft_anything_engines::locate("adb", &s.engines.tools, &s.engine_store_dir()).ok_or_else(|| {
-        ToolError::new(ErrorCode::EngineMissing, "Android platform-tools (adb) isn't installed.")
-            .with_remediation("Install it from Settings → Engines, or run engines_install with engine \"adb\".")
-    })?;
+    let path = super::external_disasm_tools::locate_as(ctx, "adb", ErrorCode::EngineMissing)?;
     Ok(Adb::new(path).cancel(cancel_of(ctx)))
 }
 
@@ -621,7 +617,7 @@ fn clip(s: &str, max: usize) -> (String, bool) {
     if s.len() <= max {
         (s.to_string(), false)
     } else {
-        let cut = s.char_indices().take_while(|(i, _)| *i < max).last().map(|(i, c)| i + c.len_utf8()).unwrap_or(0);
+        let cut = (0..=max).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0);
         (s.get(..cut).unwrap_or("").to_string(), true)
     }
 }
@@ -632,7 +628,8 @@ fn clip(s: &str, max: usize) -> (String, bool) {
 fn engines_adb_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let _: Empty = parse_params(params)?;
     let s = &ctx.session.settings;
-    let found = craft_anything_engines::locate("adb", &s.engines.tools, &s.engine_store_dir());
+    let found = s.engine_path("adb");
+    let (missing, install) = s.engine_not_found("adb");
     let mut lims = Vec::new();
     let (version, error) = match &found {
         Some(path) => match Adb::new(path.clone()).cancel(cancel_of(ctx)).timeout(Duration::from_secs(20)).version() {
@@ -649,7 +646,7 @@ fn engines_adb_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     let summary = match (&found, &version) {
         (Some(p), Some(v)) => format!("adb is available: {v} at {}.", p.display()),
         (Some(p), None) => format!("adb was found at {} but did not report a version.", p.display()),
-        (None, _) => "adb is not installed. Install it from Settings → Engines, or run engines_install with engine \"adb\".".into(),
+        (None, _) => format!("{missing} {install}"),
     };
     let e = EvidenceBuilder::new("engines_adb_check", Subject { kind: "engine".into(), sha256: None, name: Some("adb".into()) }, device_env(ctx))
         .params(json!({}))
@@ -771,6 +768,12 @@ fn adb_log_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErro
     done(e)
 }
 
+/// Whether `dumpsys package <name>` describes `package`: it has that package's `Package [name]`
+/// block. Android answers a missing one with "Unable to find package: <name>", which names it too (#235).
+fn package_found(text: &str, package: &str) -> bool {
+    text.contains(&format!("Package [{package}]"))
+}
+
 fn adb_app_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: PackageParams = parse_params(params)?;
     let serial = serial_of(&p.serial)?;
@@ -778,7 +781,7 @@ fn adb_app_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErro
     let adb = adb_for(ctx)?;
     ensure_online(&adb, serial)?;
     let text = shell_text(&adb, serial, &format!("dumpsys package {package}"), "dumpsys package")?;
-    if !text.contains(package) && !text.contains("Package [") {
+    if !package_found(&text, package) {
         return Err(ToolError::new(ErrorCode::NotFound, format!("Package {package} is not installed on {serial}."))
             .with_remediation("List installed packages with adb_apps_list."));
     }
@@ -952,6 +955,7 @@ fn adb_app_download(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     let serial = serial_of(&p.serial)?;
     let package = adb::validate_package(&p.package)?;
     let outdir = create_absent_dir(&p.output_directory)?;
+    let made = UnlessWritten::new(&outdir);
     let adb = adb_for(ctx)?.timeout(Duration::from_secs(300)).idle_timeout(Duration::from_secs(120));
     ensure_online(&adb, serial)?;
     let path_text = shell_text(&adb, serial, &format!("pm path {package}"), "pm path")?;
@@ -986,6 +990,7 @@ fn adb_app_download(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
         ))
         .coverage(Coverage::complete(pulled.len() as u64))
         .build()?;
+    made.keep();
     done(e)
 }
 
@@ -1001,6 +1006,7 @@ fn adb_file_download(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     let serial = serial_of(&p.serial)?;
     let path = adb::validate_device_path(&p.device_path)?;
     let outdir = create_absent_dir(&p.output_directory)?;
+    let made = UnlessWritten::new(&outdir);
     let adb = adb_for(ctx)?.timeout(Duration::from_secs(300)).idle_timeout(Duration::from_secs(120));
     ensure_online(&adb, serial)?;
     let out = adb.targeted(serial, ["pull", path, &outdir.to_string_lossy()])?;
@@ -1015,6 +1021,7 @@ fn adb_file_download(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         .location(Location::new("path", outdir.to_string_lossy()))
         .coverage(Coverage::complete(files.len() as u64))
         .build()?;
+    made.keep();
     done(e)
 }
 
@@ -1022,6 +1029,7 @@ fn adb_screenshot_take(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     let p: OutputDirParams = parse_params(params)?;
     let serial = serial_of(&p.serial)?;
     let outdir = create_absent_dir(&p.output_directory)?;
+    let made = UnlessWritten::new(&outdir);
     let adb = adb_for(ctx)?.timeout(Duration::from_secs(60));
     ensure_online(&adb, serial)?;
     let out = adb.exec_out(serial, "screencap -p")?;
@@ -1041,6 +1049,7 @@ fn adb_screenshot_take(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
         .location(Location::new("path", file.to_string_lossy()))
         .coverage(Coverage::complete(1))
         .build()?;
+    made.keep();
     done(e)
 }
 
@@ -1048,6 +1057,7 @@ fn adb_bugreport_save(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     let p: OutputDirParams = parse_params(params)?;
     let serial = serial_of(&p.serial)?;
     let outdir = create_absent_dir(&p.output_directory)?;
+    let made = UnlessWritten::new(&outdir);
     // Bug reports can take minutes; keep a generous wall deadline but an idle deadline so a truly
     // stuck run still ends.
     let adb = adb_for(ctx)?.timeout(Duration::from_secs(600)).idle_timeout(Duration::from_secs(180));
@@ -1065,6 +1075,7 @@ fn adb_bugreport_save(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         .location(Location::new("path", outdir.to_string_lossy()))
         .coverage(Coverage::complete(files.len() as u64))
         .build()?;
+    made.keep();
     done(e)
 }
 
@@ -1412,6 +1423,31 @@ mod tests {
         }
     }
 
+    /// #234: a call that fails before writing anything leaves no folder, so the same call can be
+    /// tried again; a folder with something in it, or a kept one, stays.
+    #[test]
+    fn a_failed_call_leaves_its_output_folder_free() {
+        let (e, d) = engine_without_adb();
+        if !adb_locatable(&e) {
+            for id in ["adb_screenshot_take", "adb_bugreport_save", "adb_file_download", "adb_app_download"] {
+                let out = d.path().join(id);
+                let args = json!({"serial": "emulator-5554", "package": "com.example.app", "device_path": "/sdcard/x", "output_directory": out});
+                assert_eq!(call_err(&e, id, args.clone()).code, ErrorCode::EngineMissing, "{id}");
+                assert!(!out.exists(), "{id} left {out:?} behind");
+                assert_eq!(call_err(&e, id, args).code, ErrorCode::EngineMissing, "{id}: the retry was blocked");
+            }
+        }
+        let (empty, written, kept) = (d.path().join("empty"), d.path().join("written"), d.path().join("kept"));
+        for dir in [&empty, &written, &kept] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        std::fs::write(written.join("part"), b"x").unwrap();
+        drop(UnlessWritten::new(&empty));
+        drop(UnlessWritten::new(&written));
+        UnlessWritten::new(&kept).keep();
+        assert!(!empty.exists() && written.exists() && kept.exists());
+    }
+
     #[test]
     fn inspect_client_never_needs_adb() {
         let (e, _d) = engine_without_adb();
@@ -1419,6 +1455,23 @@ mod tests {
         let out = e.call("engines_adb_check", json!({}), CallOptions::new(Caller::Cli)).unwrap();
         let v = out.to_json();
         assert_eq!(v["result"]["available"], adb_locatable(&e));
+    }
+
+    /// A folder set as adb's path without adb in it is named, not called "not installed".
+    #[test]
+    fn a_folder_without_adb_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = Settings { deep_mode: true, ..Default::default() };
+        settings.engines.store_dir = Some(dir.path().join("store"));
+        settings.engines.only_configured = true;
+        settings.engines.tools.adb = Some(dir.path().to_path_buf());
+        let e = Engine::new(Session::new(settings));
+        let shown = dir.path().display().to_string();
+        let v = e.call("engines_adb_check", json!({}), CallOptions::new(Caller::Cli)).unwrap().to_json();
+        let summary = v["summary"].as_str().unwrap_or_default().to_string() + &v.to_string();
+        assert!(summary.contains("has no") && summary.contains(&shown.replace('\\', "\\\\")), "{v}");
+        let err = e.call("adb_devices_find", json!({}), CallOptions::new(Caller::Cli)).unwrap_err();
+        assert!(err.message.contains("has no") && err.message.contains(&shown), "{}", err.message);
     }
 
     #[test]
@@ -1447,6 +1500,14 @@ mod tests {
         assert!(matches!(err.code, ErrorCode::ConsentRequired | ErrorCode::NotFound | ErrorCode::EngineMissing));
     }
 
+    /// #235: Android's reply for a missing package names it, and was read as the package.
+    #[test]
+    fn a_missing_package_is_not_found() {
+        assert!(!package_found("Unable to find package: com.example.missing\n", "com.example.missing"));
+        assert!(!package_found("Packages:\n  Package [com.example.other] (1a2b):\n", "com.example"));
+        assert!(package_found("Packages:\n  Package [com.example.app] (1a2b3c):\n    versionName=1.0\n", "com.example.app"));
+    }
+
     #[test]
     fn parsers_and_fragments() {
         let fields = grep_fields("  versionName=1.2.3 flags=0x1\n  versionCode=42 minSdk=21\n", &["versionName=", "versionCode=", "minSdk="]);
@@ -1463,5 +1524,13 @@ mod tests {
         assert_eq!(extra_fragment("k", ExtraType::Int, "5").unwrap(), "--ei k 5");
         assert!(extra_fragment("k", ExtraType::Int, "notnum").is_err());
         assert_eq!(extra_fragment("k", ExtraType::String, "a b").unwrap(), "--es k 'a b'");
+    }
+
+    #[test]
+    fn clip_respects_byte_limit_on_multibyte() {
+        assert_eq!(clip("aé", 2), ("a".to_string(), true));
+        assert_eq!(clip("a€b", 2), ("a".to_string(), true));
+        assert_eq!(clip("abc", 2), ("ab".to_string(), true));
+        assert_eq!(clip("abc", 3), ("abc".to_string(), false));
     }
 }

@@ -6,10 +6,10 @@ use crate::state::Screen;
 use crate::theme::{self, Tokens};
 use crate::{CraftApp, Pick, Route, icons, schema_form, widgets};
 use craft_anything_engine::{Consent, Mode};
-use egui::{Margin, RichText, Vec2};
+use egui::{RichText, Vec2};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AppCommand {
+pub(crate) enum AppCommand {
     OpenFile,
     OpenFolder,
     ToggleMode,
@@ -101,23 +101,26 @@ pub fn show(app: &mut CraftApp, ctx: &egui::Context) {
         p.selected = p.selected.saturating_sub(1);
     }
     p.selected = p.selected.min(n.saturating_sub(1));
+    // The list follows the selection only when the keys or typing moved it: every frame would pull
+    // the wheel's scroll back to it (#584).
+    let mut follow = down || up;
     let mut chosen: Option<usize> = None;
     let screen = ctx.content_rect();
     let width = 620.0_f32.min(screen.width() - 40.0);
     let pos = egui::pos2(screen.center().x - width / 2.0, screen.top() + 80.0);
     // Scrim
-    ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("palette-scrim"))).rect_filled(screen, 0.0, t.shadow.gamma_multiply(0.6));
-    let resp = egui::Area::new(egui::Id::new("palette")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+    ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("palette-scrim"))).rect_filled(screen, 0.0, t.shadow.gamma_multiply(0.6));
+    let resp = egui::Area::new(egui::Id::unique("palette")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
         egui::Frame::new()
             .fill(t.card)
             .stroke(egui::Stroke::new(1.0, t.card_border))
             .corner_radius(t.r_lg())
             .shadow(ui.visuals().window_shadow)
-            .inner_margin(Margin::same(10))
+            .inner_margin(theme::pad::PANEL)
             .show(ui, |ui| {
                 ui.set_width(width);
                 ui.horizontal(|ui| {
-                    icons::show(ui, "search", 18.0, t.text_faint);
+                    icons::show(ui, "search", theme::icon::LG, t.text_faint);
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut app.state.palette.query)
                             .hint_text(tr("Type a command or tool…"))
@@ -125,12 +128,14 @@ pub fn show(app: &mut CraftApp, ctx: &egui::Context) {
                             .desired_width(f32::INFINITY)
                             .font(egui::FontId::proportional(theme::BODY)),
                     );
+                    widgets::frameless_field(&r);
                     r.request_focus();
                     if r.changed() {
                         app.state.palette.selected = 0;
+                        follow = true;
                     }
                 });
-                ui.add_space(6.0);
+                ui.add_space(theme::space::SM);
                 ui.separator();
                 egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                     if ranked.is_empty() {
@@ -142,14 +147,14 @@ pub fn show(app: &mut CraftApp, ctx: &egui::Context) {
                         if on || r.hovered() {
                             ui.painter().rect_filled(rect, t.radius_sm, if on { t.accent_soft } else { t.hover });
                         }
-                        if on {
+                        if on && follow {
                             r.scroll_to_me(None);
                         }
                         let (icon, title, sub, tag) = match e {
                             Entry::App(_, title, icon) => (*icon, tr(title), String::new(), tr("App")),
                             Entry::Tool { id, title, summary, toolset } => ("wrench", tr(title), format!("{id} · {summary}"), tr(toolset)),
                         };
-                        r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, &title));
+                        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &title));
                         icons::paint(
                             ui,
                             egui::Rect::from_min_size(rect.min + Vec2::new(8.0, 12.0), Vec2::splat(16.0)),
@@ -163,14 +168,14 @@ pub fn show(app: &mut CraftApp, ctx: &egui::Context) {
                         let tag_g = ui.painter().layout_no_wrap(tag, egui::FontId::proportional(theme::TINY), t.text_dim);
                         let tr_ =
                             egui::Rect::from_min_size(egui::pos2(rect.right() - tag_g.size().x - 18.0, rect.top() + 6.0), tag_g.size() + Vec2::new(10.0, 4.0));
-                        ui.painter().rect_filled(tr_, 6.0, t.raised);
+                        ui.painter().rect_filled(tr_, t.r_sm(), t.raised);
                         ui.painter().galley(tr_.min + Vec2::new(5.0, 2.0), tag_g, t.text_dim);
                         if r.clicked() {
                             chosen = Some(i);
                         }
                     }
                 });
-                ui.add_space(4.0);
+                ui.add_space(theme::space::XS);
                 ui.label(RichText::new(tr("↑↓ to move · Enter to run · Esc to close")).color(t.text_faint).size(theme::TINY));
             });
     });
@@ -203,7 +208,18 @@ pub fn show(app: &mut CraftApp, ctx: &egui::Context) {
     }
 }
 
-fn run_app_command(app: &mut CraftApp, c: AppCommand) {
+/// Opens or closes the palette (Ctrl/⌘ K), once first run is done.
+pub(crate) fn toggle(app: &mut CraftApp) {
+    if app.settings.first_run_done {
+        app.state.palette.open = !app.state.palette.open;
+        app.state.palette.query.clear();
+        app.state.palette.selected = 0;
+        app.state.palette.form_tool = None;
+    }
+}
+
+/// Runs one of the app's own commands, from the palette or the macOS menu bar.
+pub(crate) fn run_app_command(app: &mut CraftApp, c: AppCommand) {
     match c {
         AppCommand::OpenFile => app.pick(Pick::OpenFile),
         AppCommand::OpenFolder => app.pick(Pick::OpenFolder),
@@ -240,7 +256,7 @@ fn form(app: &mut CraftApp, ctx: &egui::Context, tool: &str) {
     let mut back = false;
     let mut open = true;
     egui::Window::new(RichText::new(tr(spec.title)).font(theme::semibold(theme::BODY)))
-        .id(egui::Id::new("tool-form"))
+        .id(egui::Id::unique("tool-form"))
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
@@ -248,19 +264,19 @@ fn form(app: &mut CraftApp, ctx: &egui::Context, tool: &str) {
         .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 80.0))
         .show(ctx, |ui| {
             ui.label(RichText::new(spec.summary).color(t.text_dim));
-            ui.label(RichText::new(spec.id).font(theme::mono(11.5)).color(t.text_faint));
+            ui.label(RichText::new(spec.id).font(theme::mono(theme::CAPTION)).color(t.text_faint));
             if spec.effects.needs_consent() {
                 ui.horizontal(|ui| {
-                    icons::show(ui, "shield", 14.0, t.warning);
+                    icons::show(ui, "shield", theme::icon::SM, t.warning);
                     ui.label(RichText::new(tr("This runs code from the target or changes a device. Clicking Run is your OK.")).color(t.warning));
                 });
             }
-            ui.add_space(8.0);
+            ui.add_space(theme::space::SM);
             schema_form::show(ui, &fields, &mut app.state.palette.form);
             if let Some(e) = &app.state.palette.form_error {
                 ui.colored_label(t.danger, e);
             }
-            ui.add_space(10.0);
+            ui.add_space(theme::space::MD);
             ui.horizontal(|ui| {
                 if widgets::primary_icon(ui, Some("play"), "Run", true).clicked() {
                     run = true;

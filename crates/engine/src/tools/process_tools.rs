@@ -452,9 +452,24 @@ fn runtime_walkthrough_record(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
 #[serde(deny_unknown_fields)]
 pub struct CompareParams {
     /// The first run: runtime_walkthrough_record evidence (inline, {"kind":"saved",…} or a bare id).
+    #[schemars(schema_with = "evidence_input_schema")]
     pub left: Value,
     /// The second run, in the same forms.
+    #[schemars(schema_with = "evidence_input_schema")]
     pub right: Value,
+}
+
+/// A bare evidence id or the inline evidence object, as `resolve_evidence_input` reads it.
+///
+/// The schema says so: a client that meets a boolean property schema can drop the whole
+/// `tools/list` (Claude Code does), and a bare `serde_json::Value` renders as one.
+fn evidence_input_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "anyOf": [
+            { "type": "string" },
+            { "type": "object" }
+        ]
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -569,8 +584,8 @@ fn dispatched(v: &Value) -> usize {
 fn compare_filesystem(l: &Value, r: &Value) -> Dimension {
     let both_observed = l.pointer("/filesystem").is_some_and(Value::is_object) && r.pointer("/filesystem").is_some_and(Value::is_object);
     if both_observed {
-        let lc = changed_paths(l);
-        let rc = changed_paths(r);
+        let lc = changes(l);
+        let rc = changes(r);
         let status = if lc == rc { "unchanged" } else { "changed" };
         Dimension { dimension: "filesystem", status, detail: json!({"left_changes": lc.len(), "right_changes": rc.len()}) }
     } else {
@@ -578,13 +593,14 @@ fn compare_filesystem(l: &Value, r: &Value) -> Dimension {
     }
 }
 
-fn changed_paths(v: &Value) -> std::collections::BTreeSet<String> {
+/// Each changed path with how it changed: deleting a file and creating it are different runs (#300).
+fn changes(v: &Value) -> std::collections::BTreeSet<(String, String)> {
     v.pointer("/filesystem/effects")
         .and_then(Value::as_array)
         .map(|a| {
             a.iter()
-                .filter(|e| matches!(e.get("change").and_then(Value::as_str), Some("created") | Some("deleted") | Some("modified")))
-                .filter_map(|e| e.get("path").and_then(Value::as_str).map(String::from))
+                .filter_map(|e| Some((e.get("path")?.as_str()?.to_string(), e.get("change")?.as_str()?.to_string())))
+                .filter(|(_, c)| matches!(c.as_str(), "created" | "deleted" | "modified"))
                 .collect()
         })
         .unwrap_or_default()
@@ -599,6 +615,18 @@ mod tests {
         e.call(id, p, CallOptions::new(Caller::Cli).with_consent(Consent::Granted)).map(|o| o.to_json())
     }
 
+    /// #300: one run deleting a file and the other creating it matched, as only paths were compared.
+    #[test]
+    fn deleting_and_creating_a_file_differ() {
+        let run = |effects: Value| json!({"filesystem": {"effects": effects}});
+        let fx = |change: &str, path: &str| json!([{"path": path, "change": change}]);
+        let status = |l: Value, r: Value| super::compare_filesystem(&run(l), &run(r)).status;
+        assert_eq!(status(fx("deleted", "/w/a"), fx("created", "/w/a")), "changed");
+        assert_eq!(status(fx("deleted", "/w/a"), fx("deleted", "/w/a")), "unchanged");
+        assert_eq!(status(fx("deleted", "/w/a"), fx("deleted", "/w/b")), "changed");
+        assert_eq!(status(fx("unchanged", "/w/a"), json!([])), "unchanged");
+    }
+
     #[test]
     fn capture_needs_consent() {
         let e = Engine::new(crate::testing::session());
@@ -607,7 +635,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), ignore)]
+    #[cfg_attr(windows, ignore)]
     fn capture_and_compare_echo() {
         if craft_anything_platform::which::which("sh").is_none() {
             return;

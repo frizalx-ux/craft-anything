@@ -3,7 +3,7 @@
 
 use super::*;
 use craft_anything_engine::Settings;
-use craft_anything_engine::workspace::{ExistingFiles, suggest_name};
+use craft_anything_engine::workspace::{ExistingFiles, Manifest, suggest_name};
 
 /// Where a new project goes.
 #[derive(Debug, Clone, Copy, Default)]
@@ -23,6 +23,52 @@ pub fn build_with(name: &str) -> Result<&'static stacks::Stack, ToolError> {
         let known = stacks::catalogue().iter().map(|s| s.engine.clone().unwrap_or_else(|| s.name.clone())).collect::<Vec<_>>().join(", ");
         ToolError::invalid(format!("Unknown build-with {name:?}.")).with_remediation(format!("Use one of: {known}."))
     })
+}
+
+/// The stack a project starts with. One edited in place keeps what its files are built with,
+/// unless its request names another; any other goes by its request and target.
+pub(super) fn first_stack(kinds: &KindRegistry, ws: &Workspace, deep: bool) -> Option<&'static str> {
+    let m = &ws.manifest;
+    let own = m.app_in_root && kinds.named(&m.request, &m.target).is_none();
+    let found = own.then(|| stacks::found_in(&ws.app_dir())).flatten();
+    found.map(|s| s.name.as_str()).or_else(|| kinds.choose(&m.request, &m.target, deep).map(|(_, stack)| stack))
+}
+
+/// Whether `folder` already holds a project (its `craft.json` is there).
+pub fn has_project(folder: &Path) -> bool {
+    folder.join(craft_anything_engine::workspace::MANIFEST).is_file()
+}
+
+/// What a run says after opening a folder: a request typed for one that already held a project
+/// is a follow-up, not a new project's request.
+pub fn attached_request(attached: bool, request: &str) -> Option<String> {
+    attached.then(|| request.to_string())
+}
+
+/// What a created project starts with: its stack, the asset budget and build spending limit from
+/// settings, whether its pictures and models may be generated, and its builder. They go into the
+/// project's first save ([`Workspace::create_with`]), so a project on disk never lacks them. A
+/// folder that already held a project is opened instead and keeps what the person set there.
+pub struct NewProjectFields<'a> {
+    pub stack: Option<&'a str>,
+    pub budget: f64,
+    pub build_budget: Option<f64>,
+    pub generate_assets: bool,
+    pub builder: Option<&'a str>,
+}
+
+impl NewProjectFields<'_> {
+    pub fn fill(&self, m: &mut Manifest) {
+        if let Some(name) = self.stack {
+            m.stack = name.to_string();
+        }
+        m.asset_budget_usd = self.budget;
+        m.build_budget_usd = self.build_budget;
+        m.generate_assets = self.generate_assets;
+        m.builder = self.builder.map(str::to_string);
+        // Its first build names the limits it will use first (R5.3).
+        m.limits_to_tell = Some(craft_anything_engine::workspace::LimitsToTell::New);
+    }
 }
 
 /// A new project for `request` about `target` (a web address, an absolute path, or `-` for none),
@@ -45,19 +91,21 @@ pub fn new_project(
             .with_remediation("Pass https://… for a website, a full path for a program, or - for none."));
     }
     let name = suggest_name(request, &target_ref);
-    let mut ws = match place {
-        Place::Projects => Workspace::create(&settings.projects_dir(), &name, request, target_ref)?,
-        Place::In(dir) => Workspace::create(dir, &name, request, target_ref)?,
-        Place::At(folder, existing) => Workspace::create_at(folder, &name, request, target_ref, existing)?,
+    // A folder that already holds a project is attached, not recreated: its saved stack and the
+    // fields the person owns stay as they are.
+    let attached = matches!(&place, Place::At(folder, _) if has_project(folder));
+    let fields = NewProjectFields {
+        stack: stack.map(|s| s.name.as_str()),
+        budget: settings.assets.budget(),
+        build_budget: settings.build.spending_limit(),
+        generate_assets,
+        builder,
     };
-    if let Some(s) = stack {
-        ws.manifest.stack = s.name.clone();
-    }
-    let budget = settings.assets.budget();
-    ws.set_person(|m| {
-        m.asset_budget_usd = budget;
-        m.generate_assets = generate_assets;
-        m.builder = builder.map(str::to_string);
-    })?;
-    Ok(ws)
+    let fill = |m: &mut Manifest| fields.fill(m);
+    Ok(match place {
+        Place::Projects => Workspace::create_with(&settings.projects_dir(), &name, request, target_ref, fill)?,
+        Place::In(dir) => Workspace::create_with(dir, &name, request, target_ref, fill)?,
+        Place::At(folder, _) if attached => Workspace::open(folder)?,
+        Place::At(folder, existing) => Workspace::create_at_with(folder, &name, request, target_ref, existing, fill)?,
+    })
 }

@@ -147,6 +147,12 @@ impl Function {
         self.blocks.iter().any(|b| addr >= b.start && addr < b.end)
     }
 
+    /// Bounds enclosing all nonempty body blocks, including code below the entry.
+    /// Addresses in gaps still need to be checked with `contains`.
+    pub fn address_bounds(&self) -> Option<std::ops::Range<u64>> {
+        self.blocks.iter().filter(|b| b.start < b.end).map(|b| b.start..b.end).reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
+    }
+
     pub fn block_at(&self, addr: u64) -> Option<&Block> {
         self.blocks.iter().find(|b| addr >= b.start && addr < b.end)
     }
@@ -200,6 +206,7 @@ pub struct Program {
     /// block start → (end, function entry)
     block_index: BTreeMap<u64, (u64, u64)>,
     name_index: BTreeMap<String, u64>,
+    symbol_noreturn: BTreeSet<u64>,
 }
 
 const NORETURN: &[&str] = &[
@@ -245,8 +252,14 @@ fn is_noreturn(name: &str) -> bool {
     NORETURN.contains(&b) || NORETURN.contains(&b.strip_prefix('_').unwrap_or(b)) || b.contains("panicking5panic") || b.starts_with("core::panicking::")
 }
 
+/// Clear the ARM interworking Thumb bit (`addr | 1`) when analysing Thumb (`Mode::T32`) code,
+/// leaving addresses on every other ISA unchanged.
+fn clean_code_addr(mode: Mode, addr: u64) -> u64 {
+    if mode == Mode::T32 { addr & !1 } else { addr }
+}
+
 struct Scan {
-    insns: BTreeMap<u64, (u8, Flow)>,
+    insns: BTreeMap<u64, (u32, Flow)>,
     leaders: BTreeSet<u64>,
     calls: Vec<CallSite>,
     xrefs: Vec<Xref>,
@@ -292,16 +305,15 @@ impl Program {
             }
         }
         scan_plt(img, mode, &slots, &mut stubs);
+        let clean = |a: u64| clean_code_addr(mode, a);
         let mut sym_noreturn = BTreeSet::new();
         for s in bin.symbols.iter().filter(|s| s.defined && s.kind == SymbolKind::Function) {
             if is_noreturn(&s.name) {
-                sym_noreturn.insert(s.addr);
+                sym_noreturn.insert(clean(s.addr));
             }
         }
         // Seeds.
         let mut seeds: Vec<(u64, &'static str)> = Vec::new();
-        let thumb = mode == Mode::T32;
-        let clean = |a: u64| if thumb { a & !1 } else { a };
         if let Some(e) = bin.entry {
             seeds.push((clean(e), "entry_point"));
         }
@@ -323,8 +335,9 @@ impl Program {
         let mut meta_names: BTreeMap<u64, (String, &'static str)> = BTreeMap::new();
         for f in craft_anything_formats::go::functions(&img.data) {
             if f.entry != 0 {
-                meta_names.entry(f.entry).or_insert((f.name, "go_pclntab"));
-                seeds.push((f.entry, "go_pclntab"));
+                let entry = clean(f.entry);
+                meta_names.entry(entry).or_insert((f.name, "go_pclntab"));
+                seeds.push((entry, "go_pclntab"));
             }
         }
         if bin.format == Format::MachO {
@@ -332,12 +345,13 @@ impl Program {
             for c in &meta.classes {
                 for m in &c.methods {
                     if let Some(imp) = m.imp {
+                        let entry = clean(imp);
                         let class = match &c.category {
                             Some(cat) => format!("{}({cat})", c.name),
                             None => c.name.clone(),
                         };
-                        meta_names.entry(imp).or_insert_with(|| (format!("{}[{class} {}]", m.kind, m.selector), "objc"));
-                        seeds.push((imp, "objc"));
+                        meta_names.entry(entry).or_insert_with(|| (format!("{}[{class} {}]", m.kind, m.selector), "objc"));
+                        seeds.push((entry, "objc"));
                     }
                 }
             }
@@ -350,8 +364,15 @@ impl Program {
                 queue.push_back((a, src));
             }
         }
+        struct XrefSlot {
+            entry: u64,
+            xrefs: Vec<Xref>,
+            clipped: bool,
+        }
         let mut functions: BTreeMap<u64, Function> = BTreeMap::new();
-        let mut all_xrefs: Vec<Xref> = Vec::new();
+        let mut xref_slots: Vec<XrefSlot> = Vec::new();
+        let mut xref_slot_of: BTreeMap<u64, usize> = BTreeMap::new();
+        let mut total_xrefs = 0usize;
         let mut total_insns = 0usize;
         let mut hit_function_cap = false;
         let mut hit_insn_cap = false;
@@ -388,15 +409,21 @@ impl Program {
                         queue.push_back((t, "call"));
                     }
                 }
-                for &p in &scan.code_ptrs {
+                for &raw_p in &scan.code_ptrs {
+                    let p = clean(raw_p);
                     if !scan.insns.contains_key(&p) && p % mode.align() == 0 && known.insert(p) {
                         queue.push_back((p, "code_pointer"));
                     }
                 }
-                let f = build_function(entry, src, scan, &mut all_xrefs, limits.max_xrefs);
+                let room = limits.max_xrefs.saturating_sub(total_xrefs);
+                let (f, xrefs, clipped) = build_function(entry, src, scan, room);
                 for b in &f.blocks {
                     covered.insert(b.start, b.end);
                 }
+                total_xrefs += xrefs.len();
+                let idx = xref_slots.len();
+                xref_slot_of.insert(entry, idx);
+                xref_slots.push(XrefSlot { entry, xrefs, clipped });
                 functions.insert(entry, f);
             }
             if round == 0 && limits.scan_prologues && !hit_function_cap && !hit_insn_cap {
@@ -414,20 +441,63 @@ impl Program {
         // A function scanned before a later-found entry was known may have run on into it, or read
         // a switch table past its end into the next function; scan those again now that every
         // entry is known, so each keeps only its own body.
-        let overran: Vec<(u64, &'static str)> = functions
+        let overran: Vec<(usize, &'static str)> = functions
             .values()
             .filter(|f| {
                 let next = known.range(f.entry.saturating_add(1)..).next().copied().unwrap_or(u64::MAX);
                 f.blocks.iter().any(|b| known.range(b.start..b.end.max(b.start)).any(|&k| k != f.entry) || (!f.jump_tables.is_empty() && b.start >= next))
+                    || f.jump_tables.iter().any(|jt| jt.targets.iter().any(|&t| t >= next))
             })
-            .map(|f| (f.entry, f.discovered_by))
+            .filter_map(|f| xref_slot_of.get(&f.entry).map(|&idx| (idx, f.discovered_by)))
             .collect();
-        for (i, (entry, src)) in overran.into_iter().enumerate() {
-            if i % 64 == 0 && ctl.cancelled() {
-                return Err(DisasmError::Cancelled);
+        // Release all overran slots first, then reconcile overran rescans and clipped-slot
+        // refills in a single discovery-order pass so later rescans never jump ahead of earlier
+        // clipped slots for freed budget.
+        let mut overran_src: Vec<Option<&'static str>> = vec![None; xref_slots.len()];
+        for &(idx, src) in &overran {
+            if let Some(s) = overran_src.get_mut(idx) {
+                *s = Some(src);
             }
-            let scan = scan_function(&ctx, entry, &known);
-            functions.insert(entry, build_function(entry, src, scan, &mut all_xrefs, limits.max_xrefs));
+            if let Some(slot) = xref_slots.get_mut(idx) {
+                total_xrefs = total_xrefs.saturating_sub(slot.xrefs.len());
+                drop(std::mem::take(&mut slot.xrefs));
+                slot.clipped = false;
+            }
+        }
+        if !overran.is_empty() {
+            let mut checks = 0usize;
+            for (slot, src) in xref_slots.iter_mut().zip(overran_src) {
+                let need_refill = slot.clipped && total_xrefs < limits.max_xrefs;
+                if src.is_none() && !need_refill {
+                    continue;
+                }
+                if checks.is_multiple_of(64) && ctl.cancelled() {
+                    return Err(DisasmError::Cancelled);
+                }
+                checks += 1;
+                if let Some(src) = src {
+                    let scan = scan_function(&ctx, slot.entry, &known);
+                    let room = limits.max_xrefs.saturating_sub(total_xrefs);
+                    let (f, xrefs, clipped) = build_function(slot.entry, src, scan, room);
+                    total_xrefs += xrefs.len();
+                    slot.xrefs = xrefs;
+                    slot.clipped = clipped;
+                    functions.insert(slot.entry, f);
+                } else {
+                    let prev_len = slot.xrefs.len();
+                    let room = limits.max_xrefs.saturating_sub(total_xrefs);
+                    let scan = scan_function(&ctx, slot.entry, &known);
+                    let extra: Vec<Xref> = scan.xrefs.iter().skip(prev_len).take(room).copied().collect();
+                    slot.clipped = scan.xrefs.len() > prev_len.saturating_add(extra.len());
+                    drop(scan.xrefs);
+                    total_xrefs += extra.len();
+                    slot.xrefs.extend(extra);
+                }
+            }
+        }
+        let mut all_xrefs: Vec<Xref> = Vec::with_capacity(total_xrefs);
+        for slot in xref_slots {
+            all_xrefs.extend(slot.xrefs);
         }
         if hit_function_cap {
             limitations.push((
@@ -447,7 +517,7 @@ impl Program {
         // Data → code and data → string pointers.
         ctl.progress(0.93, "scanning data for pointers");
         let string_index: BTreeMap<u64, usize> = strings.iter().enumerate().map(|(i, s)| (s.addr, i)).collect();
-        pointer_scan(img, limits, &functions, &string_index, &mut all_xrefs);
+        pointer_scan(img, mode, limits, &functions, &string_index, &mut all_xrefs);
         let strings = split_at_references(strings, &all_xrefs);
         let string_index: BTreeMap<u64, usize> = strings.iter().enumerate().map(|(i, s)| (s.addr, i)).collect();
         // Re-classify references that land on strings.
@@ -480,7 +550,7 @@ impl Program {
         let main_guess = guess_main(img, mode, &functions, &slots);
         let mut names_taken: BTreeSet<String> = BTreeSet::new();
         for f in functions.values_mut() {
-            let (name, source) = function_name(img, f, &stubs, &meta_names, main_guess);
+            let (name, source) = function_name(img, mode, f, &stubs, &meta_names, main_guess);
             f.name = name;
             f.name_source = source;
             names_taken.insert(f.name.clone());
@@ -495,6 +565,12 @@ impl Program {
                 if let Some(d) = &s.demangled {
                     name_index.entry(d.clone()).or_insert(clean(s.addr));
                 }
+            }
+        }
+        for e in &bin.exports {
+            let addr = clean(e.addr);
+            if functions.contains_key(&addr) {
+                name_index.entry(e.name.clone()).or_insert(addr);
             }
         }
         let mut block_index = BTreeMap::new();
@@ -527,13 +603,31 @@ impl Program {
             "functions reached only through computed pointers or at run time may be missing; absence is not proof".into(),
         ));
         ctl.progress(1.0, "done");
-        Ok(Program { mode, functions, strings, xrefs_to, xrefs_from, import_slots: slots, data_names, stats, limitations, block_index, name_index })
+        Ok(Program {
+            mode,
+            functions,
+            strings,
+            xrefs_to,
+            xrefs_from,
+            import_slots: slots,
+            data_names,
+            stats,
+            limitations,
+            block_index,
+            name_index,
+            symbol_noreturn: sym_noreturn,
+        })
     }
 
     /// True when function discovery stopped at the function or instruction cap, so the function
     /// list (and everything derived from it) is incomplete.
     pub fn discovery_capped(&self) -> bool {
         self.limitations.iter().any(|(c, _)| c == "function_limit" || c == "instruction_limit")
+    }
+
+    /// The same known targets used to stop function scanning, independent of call conditions.
+    pub(crate) fn call_is_noreturn(&self, call: &CallSite) -> bool {
+        call.import.as_deref().is_some_and(is_noreturn) || call.target.is_some_and(|target| self.symbol_noreturn.contains(&target))
     }
 
     /// The function whose blocks contain `addr` (or whose range does).
@@ -695,25 +789,35 @@ fn collect_strings(img: &Image, limits: &Limits) -> Vec<ProgString> {
     let mut out = Vec::new();
     let raw = matches!(bin.format, Format::Raw | Format::DosCom | Format::DosMz);
     let mut budget = limits.max_data_scan;
-    for s in &bin.sections {
+    // (name, address, file offset, bytes in the file) of each region to read strings from.
+    let regions: Vec<(&str, u64, Option<u64>, u64)> = if bin.sections.is_empty() {
+        // No section headers (firmware, or headers removed): every loaded segment, code ones too,
+        // as for a raw image, because read-only data often shares the code's segment then.
+        // Bytes past the segment's size in memory are not mapped, so they are not read.
+        bin.segments.iter().map(|g| (g.name.as_str(), g.addr, Some(g.file_offset), g.file_size.min(g.size))).filter(|&(_, _, _, n)| n > 0).collect()
+    } else {
+        bin.sections
+            .iter()
+            .filter(|s| !((s.exec && !raw) || !s.alloc || matches!(s.kind, "debug" | "bss")))
+            .map(|s| (s.name.as_str(), s.addr, s.file_offset, s.file_size))
+            .collect()
+    };
+    for (name, addr, file_offset, file_size) in regions {
         if out.len() >= limits.max_strings || budget == 0 {
             break;
         }
-        if (s.exec && !raw) || !s.alloc || matches!(s.kind, "debug" | "bss") {
-            continue;
-        }
-        let Some(off) = s.file_offset.and_then(|o| usize::try_from(o).ok()) else { continue };
-        let n = usize::try_from(s.file_size).unwrap_or(0).min(budget);
+        let Some(off) = file_offset.and_then(|o| usize::try_from(o).ok()) else { continue };
+        let n = usize::try_from(file_size).unwrap_or(0).min(budget);
         budget -= n;
         let Some(bytes) = img.data.get(off..off.saturating_add(n).min(img.data.len())) else { continue };
         for f in craft_anything_formats::strings::extract(bytes, 0, limits.string_min_len, limits.max_strings - out.len()) {
             out.push(ProgString {
-                addr: s.addr.wrapping_add(f.offset),
+                addr: addr.wrapping_add(f.offset),
                 file_offset: off as u64 + f.offset,
                 byte_len: f.byte_len,
                 encoding: f.encoding,
                 text: f.text,
-                section: s.name.clone(),
+                section: name.to_string(),
             });
         }
     }
@@ -818,7 +922,12 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                     if let Some(name) = ctx.stubs.get(&target).filter(|_| a == first) {
                         sc.thunk_of = Some(name.clone());
                     }
-                    if target != entry && (known.contains(&target) || !img.is_exec(target)) {
+                    // An unconditional jump below the entry, to code this function hasn't
+                    // reached another way, leaves it: a tail call to a function nothing else
+                    // names (a stripped program's `frame_dummy` jumping to `register_tm_clones`,
+                    // or a jump to a `.cold` part). Its target is analysed as a function of its own.
+                    let below = target < entry && !sc.leaders.contains(&target) && !sc.insns.contains_key(&target);
+                    if target != entry && (known.contains(&target) || !img.is_exec(target) || below) {
                         sc.tails.push(target);
                     } else {
                         sc.leaders.insert(target);
@@ -842,7 +951,7 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                     let import = ctx.stubs.get(&target).cloned();
                     let noreturn = import.as_deref().is_some_and(is_noreturn) || ctx.sym_noreturn.contains(&target);
                     sc.calls.push(CallSite { site: a, target: Some(target), import, indirect: false });
-                    if noreturn {
+                    if noreturn && ins.cond.is_none() {
                         break;
                     }
                 }
@@ -853,7 +962,7 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                     }
                     let noreturn = import.as_deref().is_some_and(is_noreturn);
                     sc.calls.push(CallSite { site: a, target: None, import, indirect: true });
-                    if noreturn {
+                    if noreturn && ins.cond.is_none() {
                         break;
                     }
                 }
@@ -982,7 +1091,7 @@ fn read_table(img: &Image, site: u64, table: u64, size: u8, bound: usize, decode
     Some(JumpTable { site, table, entry_size: size, targets: uniq })
 }
 
-fn build_function(entry: u64, src: &'static str, sc: Scan, all_xrefs: &mut Vec<Xref>, max_xrefs: usize) -> Function {
+fn build_function(entry: u64, src: &'static str, sc: Scan, xref_room: usize) -> (Function, Vec<Xref>, bool) {
     let jt_targets: BTreeMap<u64, Vec<u64>> = sc.jump_tables.iter().map(|j| (j.site, j.targets.clone())).collect();
     let mut blocks: Vec<Block> = Vec::new();
     let mut cur: Option<Block> = None;
@@ -1046,10 +1155,11 @@ fn build_function(entry: u64, src: &'static str, sc: Scan, all_xrefs: &mut Vec<X
         finish(&mut b, prev_flow, prev_addr, &contains);
         blocks.push(b);
     }
-    let room = max_xrefs.saturating_sub(all_xrefs.len());
-    all_xrefs.extend(sc.xrefs.iter().take(room).copied());
+    let clipped = sc.xrefs.len() > xref_room;
+    let xrefs: Vec<Xref> = sc.xrefs.iter().take(xref_room).copied().collect();
+    drop(sc.xrefs);
     let end = blocks.iter().map(|b| b.end).max().unwrap_or(entry);
-    Function {
+    let func = Function {
         entry,
         name: String::new(),
         name_source: "generated",
@@ -1064,7 +1174,8 @@ fn build_function(entry: u64, src: &'static str, sc: Scan, all_xrefs: &mut Vec<X
         unresolved_indirect_jumps: sc.unresolved,
         tail_calls: sc.tails,
         returns: sc.returns,
-    }
+    };
+    (func, xrefs, clipped)
 }
 
 /// Addresses in executable gaps that start like a function.
@@ -1076,17 +1187,26 @@ fn prologue_scan(img: &Image, mode: Mode, covered: &BTreeMap<u64, u64>) -> Vec<u
         _ => return out,
     };
     let is_covered = |a: u64| covered.range(..=a).next_back().is_some_and(|(_, &end)| a < end);
-    for s in img.bin.sections.iter().filter(|s| s.alloc && s.exec && s.file_offset.is_some()) {
-        if s.name.starts_with(".plt") || s.name == "__stubs" || s.name == ".init" || s.name == ".fini" {
-            continue;
-        }
-        let Some(mut a) = s.addr.checked_add(step - 1).map(|a| a & !(step - 1)) else { continue };
-        let end = s.addr.saturating_add(s.file_size);
+    // (start, bytes in the file) of each executable range: sections, or the segments when the file has none.
+    let mut ranges: Vec<(u64, u64)> = img
+        .bin
+        .sections
+        .iter()
+        .filter(|s| s.alloc && s.exec && s.file_offset.is_some())
+        .filter(|s| !(s.name.starts_with(".plt") || s.name == "__stubs" || s.name == ".init" || s.name == ".fini"))
+        .map(|s| (s.addr, s.file_size))
+        .collect();
+    if img.bin.sections.is_empty() {
+        ranges.extend(img.bin.segments.iter().filter(|s| s.exec && s.file_size > 0).map(|s| (s.addr, s.file_size)));
+    }
+    for (start, size) in ranges {
+        let Some(mut a) = start.checked_add(step - 1).map(|a| a & !(step - 1)) else { continue };
+        let end = start.saturating_add(size);
         while a.checked_add(4).is_some_and(|e| e <= end) && out.len() < 200_000 {
             if !is_covered(a)
                 && let Some(b) = img.read(a, 8)
             {
-                let prev_ok = a == s.addr || img.read(a - 1, 1).is_some_and(|p| matches!(p.first(), Some(0xc3 | 0xcc | 0x90 | 0x00 | 0xc2)));
+                let prev_ok = a == start || img.read(a - 1, 1).is_some_and(|p| matches!(p.first(), Some(0xc3 | 0xcc | 0x90 | 0x00 | 0xc2)));
                 let hit = match mode {
                     Mode::X64 => {
                         prev_ok
@@ -1133,7 +1253,7 @@ fn prologue_scan(img: &Image, mode: Mode, covered: &BTreeMap<u64, u64>) -> Vec<u
     out
 }
 
-fn pointer_scan(img: &Image, limits: &Limits, functions: &BTreeMap<u64, Function>, strings: &BTreeMap<u64, usize>, xrefs: &mut Vec<Xref>) {
+fn pointer_scan(img: &Image, mode: Mode, limits: &Limits, functions: &BTreeMap<u64, Function>, strings: &BTreeMap<u64, usize>, xrefs: &mut Vec<Xref>) {
     let bin = &img.bin;
     let ptr = img.pointer_size();
     if ptr < 4 {
@@ -1157,8 +1277,9 @@ fn pointer_scan(img: &Image, limits: &Limits, functions: &BTreeMap<u64, Function
                 && v != 0
             {
                 let Some(from) = s.addr.checked_add(i as u64) else { break };
-                if functions.contains_key(&v) {
-                    xrefs.push(Xref { from, to: v, kind: XrefKind::Pointer });
+                let code_target = clean_code_addr(mode, v);
+                if functions.contains_key(&code_target) {
+                    xrefs.push(Xref { from, to: code_target, kind: XrefKind::Pointer });
                 } else if strings.contains_key(&v) {
                     xrefs.push(Xref { from, to: v, kind: XrefKind::String });
                 }
@@ -1173,7 +1294,7 @@ fn pointer_scan(img: &Image, limits: &Limits, functions: &BTreeMap<u64, Function
 
 /// `_start` passes `main` to `__libc_start_main` in the first argument register.
 fn guess_main(img: &Image, mode: Mode, functions: &BTreeMap<u64, Function>, slots: &BTreeMap<u64, SlotInfo>) -> Option<u64> {
-    let entry = img.bin.entry?;
+    let entry = clean_code_addr(mode, img.bin.entry?);
     let f = functions.get(&entry)?;
     let call = f.calls.iter().find(|c| c.import.as_deref().map(bare) == Some("__libc_start_main"))?;
     let arg = match mode {
@@ -1200,6 +1321,7 @@ fn guess_main(img: &Image, mode: Mode, functions: &BTreeMap<u64, Function>, slot
 
 fn function_name(
     img: &Image,
+    mode: Mode,
     f: &Function,
     stubs: &BTreeMap<u64, String>,
     meta: &BTreeMap<u64, (String, &'static str)>,
@@ -1207,12 +1329,12 @@ fn function_name(
 ) -> (String, &'static str) {
     let bin = &img.bin;
     let mut syms: Vec<&craft_anything_formats::Symbol> =
-        bin.symbols.iter().filter(|s| s.defined && s.kind == SymbolKind::Function && (s.addr == f.entry || s.addr == f.entry | 1)).collect();
+        bin.symbols.iter().filter(|s| s.defined && s.kind == SymbolKind::Function && clean_code_addr(mode, s.addr) == f.entry).collect();
     syms.sort_by_key(|s| (!s.global, s.name.starts_with('$'), s.name.len()));
     if let Some(s) = syms.first() {
         return (s.name.clone(), "symbol");
     }
-    if let Some(e) = bin.exports.iter().find(|e| e.addr == f.entry) {
+    if let Some(e) = bin.exports.iter().find(|e| clean_code_addr(mode, e.addr) == f.entry) {
         return (e.name.clone(), "export");
     }
     if let Some((n, source)) = meta.get(&f.entry) {
@@ -1230,7 +1352,7 @@ fn function_name(
     if Some(f.entry) == main_guess {
         return ("main".into(), "heuristic");
     }
-    if Some(f.entry) == bin.entry {
+    if bin.entry.map(|e| clean_code_addr(mode, e)) == Some(f.entry) {
         return ("entry".into(), "entry_point");
     }
     (format!("sub_{:x}", f.entry), "generated")
@@ -1295,6 +1417,109 @@ mod tests {
         assert_eq!(p.function_containing(l.code_va + 0x45).unwrap().entry, helper.entry);
         let asm = p.instructions(&img, main, true);
         assert_eq!(asm.first().unwrap().text(), "push rbp");
+    }
+
+    #[test]
+    fn a_jump_below_the_entry_is_a_tail_call_to_a_function_of_its_own() {
+        // `start` (the entry point) at 0x1000; an unnamed function at 0x1010 with no prologue
+        // (`lea rax, [rip]; ret`) that nothing calls; `thunk` at 0x1020 (`endbr64; jmp 0x1010`).
+        let below = vec![0x48, 0x8d, 0x05, 0x00, 0x00, 0x00, 0x00, 0xc3];
+        let thunk = vec![0xf3, 0x0f, 0x1e, 0xfa, 0xe9, 0xe7, 0xff, 0xff, 0xff];
+        let (_, p) = analyze(tk::program_facts::elf_with_functions(&[("start", vec![0xc3]), ("", below), ("thunk", thunk)]));
+        let t = p.function_by_name("thunk").unwrap();
+        assert_eq!(t.size(), 9, "{:?}", t.blocks);
+        assert_eq!(t.tail_calls, [0x1010]);
+        let f = p.functions.get(&0x1010).expect("the jump target is a function");
+        assert_eq!(f.size(), 8);
+        assert_eq!(p.function_containing(0x1010).unwrap().entry, 0x1010);
+        assert!(!t.contains(0x1010) && !f.contains(0x1020));
+    }
+
+    #[test]
+    fn a_branch_back_below_the_entry_stays_in_the_function() {
+        // A conditional branch to a block below the entry keeps it in the body, as before; so
+        // does a later jump back to it.
+        let below = vec![0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3];
+        // push rbp; mov rbp, rsp; test edi, edi; je 0x1010; jmp 0x1010
+        let hot = vec![0x55, 0x48, 0x89, 0xe5, 0x85, 0xff, 0x0f, 0x84, 0xe4, 0xff, 0xff, 0xff, 0xe9, 0xdf, 0xff, 0xff, 0xff];
+        let (_, p) = analyze(tk::program_facts::elf_with_functions(&[("start", vec![0xc3]), ("", below), ("hot", hot)]));
+        let h = p.function_by_name("hot").unwrap();
+        assert!(h.contains(0x1010), "{:?}", h.blocks);
+        assert!(h.tail_calls.is_empty(), "{:?}", h.tail_calls);
+        assert!(!p.functions.contains_key(&0x1010));
+    }
+
+    #[test]
+    fn a_jump_into_a_block_below_the_entry_already_in_the_function_stays_in_it() {
+        // `mov eax, 1; ret` at 0x1010, reached first by `je 0x1010`; the later `jmp 0x1015`
+        // lands on its `ret`, which is already part of the body.
+        let below = vec![0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3];
+        // push rbp; mov rbp, rsp; test esi, esi; je 0x1035; test edi, edi; je 0x1010; ret; jmp 0x1015
+        let hot = vec![
+            0x55, 0x48, 0x89, 0xe5, 0x85, 0xf6, 0x0f, 0x84, 0x09, 0x00, 0x00, 0x00, 0x85, 0xff, 0x0f, 0x84, 0xdc, 0xff, 0xff, 0xff, 0xc3, 0xe9, 0xdb, 0xff,
+            0xff, 0xff,
+        ];
+        let (_, p) = analyze(tk::program_facts::elf_with_functions(&[("start", vec![0xc3]), ("", below), ("hot", hot)]));
+        let h = p.function_by_name("hot").unwrap();
+        assert!(h.contains(0x1010) && h.contains(0x1015), "{:?}", h.blocks);
+        assert!(h.tail_calls.is_empty(), "{:?}", h.tail_calls);
+        assert!(!p.functions.contains_key(&0x1015) && !p.functions.contains_key(&0x1010));
+    }
+
+    #[test]
+    fn a_program_with_no_section_headers_is_found_by_its_dynamic_symbols() {
+        for table in [tk::flutter::SymbolTable::DynamicHash, tk::flutter::SymbolTable::DynamicGnuHash] {
+            let names = ["inflate", "deflate", "adler32"];
+            let (img, p) = analyze(tk::sectionless::sectionless_elf(true, false, &names, table));
+            assert!(img.bin.sections.is_empty());
+            for name in names {
+                let f = p.function_by_name(name).unwrap_or_else(|| panic!("{name} not found"));
+                assert_eq!(f.discovered_by, "symbol");
+            }
+            assert_eq!(p.functions.len(), 3);
+        }
+    }
+
+    #[test]
+    fn strings_are_found_in_the_segments_when_there_are_no_sections() {
+        let (mut elf, l) = tk::elf64(tk::ElfArch::X86_64, false);
+        let (_, sectioned) = analyze(elf.clone());
+        let hello = |p: &Program| p.strings.iter().find(|s| s.text == "Hello, Craft!").map(|s| (s.addr, s.file_offset));
+        assert_eq!(hello(&sectioned), Some((l.rodata_va, l.rodata_va - tk::ELF_BASE)));
+        // Remove the section header table: offset, count and name-table index.
+        elf[40..48].fill(0);
+        elf[60..64].fill(0);
+        let (img, p) = analyze(elf.clone());
+        assert!(img.bin.sections.is_empty());
+        assert_eq!(hello(&p), hello(&sectioned), "the same string at the same address");
+        let s = p.strings.iter().find(|s| s.text == "Hello, Craft!").unwrap();
+        assert!(img.bin.segments.iter().any(|g| g.name == s.section), "named after its segment: {}", s.section);
+        // A code segment that claims more file bytes than the file has, and than it has in memory:
+        // only the bytes it maps are read. Its header is the second one; the first is PT_INTERP.
+        let phoff = usize::try_from(u64::from_le_bytes(elf[32..40].try_into().unwrap())).unwrap();
+        let load = phoff + 56;
+        assert_eq!(elf[load..load + 4], [1, 0, 0, 0], "PT_LOAD");
+        elf[load + 32..load + 40].copy_from_slice(&u64::MAX.to_le_bytes());
+        let (img, p) = analyze(elf);
+        let code = img.bin.segments.iter().find(|g| g.exec).unwrap();
+        assert!(code.file_size > code.size, "file size {} is clamped to the file, not to memory {}", code.file_size, code.size);
+        assert_eq!(hello(&p), hello(&sectioned));
+        for s in &p.strings {
+            let g = img.bin.segments.iter().find(|g| g.name == s.section).unwrap();
+            assert!(s.addr >= g.addr && s.addr + s.byte_len <= g.addr + g.size, "{s:?} is inside {} as mapped", g.name);
+        }
+    }
+
+    #[test]
+    fn the_prologue_scan_walks_executable_segments_when_there_are_no_sections() {
+        let (mut elf, l) = tk::elf64(tk::ElfArch::X86_64, false);
+        // Remove the section header table: offset, count and name-table index.
+        elf[40..48].fill(0);
+        elf[60..64].fill(0);
+        let (img, p) = analyze(elf);
+        assert!(img.bin.sections.is_empty());
+        let hidden = p.functions.get(&(l.code_va + tk::x64::HIDDEN)).expect("the scan finds it without sections");
+        assert_eq!(hidden.discovered_by, "prologue");
     }
 
     #[test]
@@ -1417,6 +1642,12 @@ mod tests {
         assert_eq!(p.functions.get(&0x1080).map(|f| f.insn_count), Some(9));
     }
 
+    fn analyze_uncancelled(img: &Image) {
+        if let Err(e) = Program::analyze(img, &Limits::default(), &NoControl) {
+            assert!(!matches!(e, DisasmError::Cancelled), "analysis reported cancellation without a cancel request");
+        }
+    }
+
     #[test]
     fn cancellation_is_honoured() {
         struct Stop;
@@ -1442,9 +1673,9 @@ mod tests {
             for arch in [Arch::X86, Arch::X86_64, Arch::Arm, Arch::Aarch64, Arch::X86_16] {
                 for seed in 0..4 {
                     let mut img = Image::raw(Arc::from(tk::noise(seed, 64)), arch, base);
-                    let _ = Program::analyze(&img, &Limits::default(), &NoControl);
+                    analyze_uncancelled(&img);
                     img.bin.sections[0].name = ".plt".into();
-                    let _ = Program::analyze(&img, &Limits::default(), &NoControl);
+                    analyze_uncancelled(&img);
                 }
             }
             let _ = tx.send(());
@@ -1459,16 +1690,73 @@ mod tests {
         for sample in [elf, a64, tk::pe64(), tk::macho64()] {
             for m in tk::mutations(&sample) {
                 if let Ok(img) = Image::parse(Arc::from(m)) {
-                    let _ = Program::analyze(&img, &Limits::default(), &NoControl);
+                    analyze_uncancelled(&img);
                 }
             }
         }
         for seed in 0..16 {
             let raw = Image::raw(Arc::from(tk::noise(seed, 4096)), craft_anything_formats::Arch::X86_64, 0x1000);
-            let _ = Program::analyze(&raw, &Limits::default(), &NoControl);
+            analyze_uncancelled(&raw);
             let raw = Image::raw(Arc::from(tk::noise(seed, 4096)), craft_anything_formats::Arch::Aarch64, 0x1000);
-            let _ = Program::analyze(&raw, &Limits::default(), &NoControl);
+            analyze_uncancelled(&raw);
         }
+        // WebAssembly bodies: truncated, bit-flipped and resized modules, and noise after the
+        // header. No decoded operand or flow may keep the placeholder of an unresolved target.
+        let wasm = crate::wasm::tests::module(&[crate::wasm::tests::BRANCHES, crate::wasm::tests::TABLE]);
+        let mut wasm_samples = tk::mutations(&wasm);
+        wasm_samples.extend(tk::mutations(&tk::formats::wasm_module()));
+        for seed in 0..16 {
+            let mut m = b"\0asm\x01\0\0\0".to_vec();
+            m.extend(tk::noise(seed, 512));
+            wasm_samples.push(m);
+        }
+        // Many large `br_table`s, whole and damaged: the module's target limit bounds them.
+        let tables = crate::wasm::tests::tables_body(8, 3000);
+        let tables = crate::wasm::tests::module(&[&tables, &tables, &tables]);
+        wasm_samples.extend(tk::mutations(&tables));
+        wasm_samples.push(tables);
+        let small = crate::wasm::WasmLimits { max_table_targets: 1, max_insns_per_function: 7, ..Default::default() };
+        let few_targets = crate::wasm::WasmLimits { max_total_targets: 5000, ..Default::default() };
+        for m in &wasm_samples {
+            for limits in [crate::wasm::WasmLimits::default(), small, few_targets] {
+                let Ok(code) = crate::wasm::decode_module(m, &limits, &NoControl) else { continue };
+                assert!(code.total_targets <= limits.max_total_targets, "{} targets kept", code.total_targets);
+                for insn in code.functions.iter().flat_map(|f| &f.insns) {
+                    assert!(insn.operands.len() < 200, "{insn:?}");
+                    assert!(!insn.ops.contains(&Op::Addr(u64::MAX)), "{insn:?}");
+                    assert!(!matches!(insn.flow, Flow::Jump { target: u64::MAX } | Flow::Cond { target: u64::MAX }), "{insn:?}");
+                    let _ = insn.text();
+                }
+            }
+        }
+    }
+
+    /// Verify that capping per-function cross-references copies only the retained prefix into a
+    /// fresh `Vec` instead of keeping a large scan buffer's capacity alive.
+    #[test]
+    fn build_function_releases_excess_scan_xref_capacity() {
+        let make_scan = |n: usize| Scan {
+            insns: BTreeMap::new(),
+            leaders: BTreeSet::new(),
+            calls: Vec::new(),
+            xrefs: (0..n as u64).map(|i| Xref { from: 0x1000 + i * 4, to: 0x2000 + i * 4, kind: XrefKind::Call }).collect(),
+            jump_tables: Vec::new(),
+            tails: Vec::new(),
+            code_ptrs: Vec::new(),
+            truncated: false,
+            unresolved: 0,
+            thunk_of: None,
+            returns: true,
+        };
+        let (_, empty, clipped0) = build_function(0x1000, "test", make_scan(4096), 0);
+        assert!(clipped0);
+        assert!(empty.is_empty());
+        assert_eq!(empty.capacity(), 0);
+
+        let (_, small, clipped3) = build_function(0x1000, "test", make_scan(4096), 3);
+        assert!(clipped3);
+        assert_eq!(small.len(), 3);
+        assert!(small.capacity() < 64, "retained oversized capacity: {}", small.capacity());
     }
 
     #[test]

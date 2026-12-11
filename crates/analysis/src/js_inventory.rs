@@ -62,6 +62,7 @@ pub struct Inventory {
     pub containers: Vec<Value>,
     pub contradictions: Vec<Value>,
     pub truncated: bool,
+    pub unopened_nested: usize,
     pub hashed_bytes: u64,
 }
 
@@ -74,9 +75,11 @@ impl Inventory {
         m
     }
 
-    /// `inv_` + sha256 over (path, sha256) pairs: equal content trees share an id.
+    /// `inv_` + sha256 over (path, sha256) pairs, sorted: equal content trees share an id whatever
+    /// order their archive lists them in (#281).
     pub fn content_id(&self) -> String {
-        let pairs: Vec<(&str, Option<&str>)> = self.entries.iter().map(|e| (e.path.as_str(), e.sha256.as_deref())).collect();
+        let mut pairs: Vec<(&str, Option<&str>)> = self.entries.iter().map(|e| (e.path.as_str(), e.sha256.as_deref())).collect();
+        pairs.sort_unstable();
         format!("inv_{}", sha256_hex(craft_anything_evidence::canonical_json(&json!(pairs)).as_bytes()))
     }
 }
@@ -278,8 +281,10 @@ impl<'c> Inventorier<'c> {
         if archive {
             if depth >= self.limits.max_depth {
                 self.note_last("nested archive not opened: depth limit");
+                self.inv.unopened_nested = self.inv.unopened_nested.saturating_add(1);
             } else if bytes.len() as u64 > self.limits.max_nested_bytes {
                 self.note_last("nested archive not opened: too large");
+                self.inv.unopened_nested = self.inv.unopened_nested.saturating_add(1);
             } else {
                 self.add_archive(&format!("{path}!/"), bytes, kind, depth + 1)?;
             }
@@ -406,14 +411,21 @@ pub fn compare_inventories(l: &Inventory, r: &Inventory, max_rows: usize) -> Val
     let mut changed = Vec::new();
     let mut moved = Vec::new();
     let mut unchanged = 0usize;
-    let r_by_hash: BTreeMap<&str, &str> = rm.values().filter_map(|e| Some((e.sha256.as_deref()?, e.path.as_str()))).collect();
+    // Where a file may have moved: the right's new paths by content, each taken once, so two
+    // copies don't both move to one file (#283).
+    let mut move_to: BTreeMap<&str, std::collections::VecDeque<&str>> = BTreeMap::new();
+    for x in rm.values().filter(|x| !lm.contains_key(x.path.as_str())) {
+        if let Some(h) = x.sha256.as_deref() {
+            move_to.entry(h).or_default().push_back(x.path.as_str());
+        }
+    }
     for (p, e) in &lm {
         match rm.get(p) {
             Some(x) if x.sha256 == e.sha256 => unchanged += 1,
             Some(x) => changed.push(json!({"path": p, "kind": e.kind, "size": [e.size, x.size], "sha256": [e.sha256, x.sha256]})),
-            None => match e.sha256.as_deref().and_then(|h| r_by_hash.get(h)) {
-                Some(to) if !lm.contains_key(to) => moved.push(json!({"from": p, "to": to})),
-                _ => removed.push(json!({"path": p, "kind": e.kind, "size": e.size})),
+            None => match e.sha256.as_deref().and_then(|h| move_to.get_mut(h)).and_then(std::collections::VecDeque::pop_front) {
+                Some(to) => moved.push(json!({"from": p, "to": to})),
+                None => removed.push(json!({"path": p, "kind": e.kind, "size": e.size})),
             },
         }
     }
@@ -424,8 +436,10 @@ pub fn compare_inventories(l: &Inventory, r: &Inventory, max_rows: usize) -> Val
         }
     }
     let total = added.len() + removed.len() + changed.len() + moved.len();
+    let rows_capped = [added.len(), removed.len(), changed.len(), moved.len()].iter().any(|n| *n > max_rows);
     json!({
         "identical": total == 0 && l.content_id() == r.content_id(),
+        "rows_capped": rows_capped,
         "left": {"root": l.root, "content_id": l.content_id(), "files": lm.len()},
         "right": {"root": r.root, "content_id": r.content_id(), "files": rm.len()},
         "counts": {"added": added.len(), "removed": removed.len(), "changed": changed.len(), "moved": moved.len(), "unchanged": unchanged},
@@ -456,7 +470,24 @@ mod tests {
         // Depth limit stops expansion.
         let mut shallow = Inventorier::new("b", "zip", InvLimits { max_depth: 0, ..Default::default() }, &|| false);
         shallow.add_file("outer.zip", &z, 0).unwrap();
-        assert_eq!(shallow.finish().entries.len(), 1);
+        let shallow = shallow.finish();
+        assert_eq!(shallow.entries.len(), 1);
+        assert_eq!(serde_json::to_value(&shallow).unwrap()["unopened_nested"], 1);
+        assert!(!shallow.truncated);
+        assert_eq!(shallow.entries[0].note.as_deref(), Some("nested archive not opened: depth limit"));
+    }
+
+    #[test]
+    fn oversized_nested_archive_is_counted_without_truncating_the_listing() {
+        let z = fx::zip_stored(&[("leaf.txt", b"leaf")]);
+        let mut inv = Inventorier::new("bundle", "directory", InvLimits { max_nested_bytes: 0, ..Default::default() }, &|| false);
+        inv.add_file("inner.zip", &z, 0).unwrap();
+        inv.add_file("other.txt", b"other", 0).unwrap();
+        let inv = inv.finish();
+        assert_eq!(serde_json::to_value(&inv).unwrap()["unopened_nested"], 1);
+        assert!(!inv.truncated);
+        assert_eq!(inv.entries.len(), 2);
+        assert_eq!(inv.entries[0].note.as_deref(), Some("nested archive not opened: too large"));
     }
 
     #[test]
@@ -472,6 +503,58 @@ mod tests {
         b.add_file("new.js", b"4", 0).unwrap();
         let d = compare_inventories(&a.finish(), &b.finish(), 100);
         assert_eq!(d["counts"], json!({"added": 1, "removed": 0, "changed": 1, "moved": 1, "unchanged": 1}));
+    }
+
+    /// Counts stay complete while the row lists are cut; `rows_capped` says which happened.
+    #[test]
+    fn a_capped_comparison_says_rows_were_cut() {
+        let mut a = Inventorier::new("a", "directory", InvLimits::default(), &|| false);
+        a.add_file("x.js", b"1", 0).unwrap();
+        a.add_file("y.js", b"2", 0).unwrap();
+        let mut b = Inventorier::new("b", "directory", InvLimits::default(), &|| false);
+        b.add_file("x.js", b"11", 0).unwrap();
+        b.add_file("y.js", b"22", 0).unwrap();
+        let (a, b) = (a.finish(), b.finish());
+        let capped = compare_inventories(&a, &b, 1);
+        assert_eq!(capped["counts"]["changed"], 2);
+        assert_eq!(capped["changed"].as_array().map(Vec::len), Some(1));
+        assert_eq!(capped["rows_capped"], true);
+        let all = compare_inventories(&a, &b, 100);
+        assert_eq!(all["rows_capped"], false);
+        assert_eq!(all["changed"].as_array().map(Vec::len), Some(2));
+    }
+
+    /// #281: the same files listed in another order are the same content tree.
+    #[test]
+    fn member_order_does_not_change_the_content_id() {
+        let zip = |files: &[(&str, &[u8])]| {
+            let mut i = Inventorier::new("a.zip", "zip", InvLimits::default(), &|| false);
+            i.add_archive("", &fx::zip_stored(files), "zip", 0).unwrap();
+            i.finish()
+        };
+        let (x, y): (&[u8], &[u8]) = (b"one", b"two");
+        let (ab, ba) = (zip(&[("a.txt", x), ("b.txt", y)]), zip(&[("b.txt", y), ("a.txt", x)]));
+        assert_eq!(ab.content_id(), ba.content_id());
+        assert_eq!(compare_inventories(&ab, &ba, 100)["identical"], true);
+        assert_ne!(ab.content_id(), zip(&[("a.txt", y), ("b.txt", x)]).content_id(), "swapped contents differ");
+    }
+
+    /// #283: two identical old files both "moved" to one new file, and nothing was removed.
+    #[test]
+    fn each_new_file_is_one_move() {
+        let inv = |files: &[&str]| {
+            let mut i = Inventorier::new("x", "directory", InvLimits::default(), &|| false);
+            for f in files {
+                i.add_file(f, b"SAME", 0).unwrap();
+            }
+            i.finish()
+        };
+        let d = compare_inventories(&inv(&["a/license.txt", "b/license.txt"]), &inv(&["c/license.txt"]), 100);
+        assert_eq!(d["counts"], json!({"added": 0, "removed": 1, "changed": 0, "moved": 1, "unchanged": 0}), "{d}");
+        let d = compare_inventories(&inv(&["a/license.txt", "b/license.txt"]), &inv(&["c/license.txt", "d/license.txt"]), 100);
+        assert_eq!(d["counts"], json!({"added": 0, "removed": 0, "changed": 0, "moved": 2, "unchanged": 0}), "{d}");
+        let to: std::collections::BTreeSet<&str> = d["moved"].as_array().unwrap().iter().filter_map(|m| m["to"].as_str()).collect();
+        assert_eq!(to.len(), 2, "two different destinations: {d}");
     }
 
     #[test]

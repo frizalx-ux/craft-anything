@@ -18,19 +18,29 @@ const SECRET: &str = "tok-SECRET-123";
 
 /// Start a fake CDP endpoint. Returns (endpoint url, a flag set true once a WS connection closed).
 fn fake_cdp() -> (String, Arc<AtomicBool>) {
+    let (url, ws_seen, _) = fake_cdp_with_dialogs(false);
+    (url, ws_seen)
+}
+
+/// Like [`fake_cdp`], with an optional `Page.javascriptDialogOpening` on Page.enable.
+/// The third flag is set when the client answers it with `Page.handleJavaScriptDialog`.
+fn fake_cdp_with_dialogs(dialog: bool) -> (String, Arc<AtomicBool>, Arc<AtomicBool>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let url = format!("http://127.0.0.1:{port}");
     let ws_seen = Arc::new(AtomicBool::new(false));
     let ws_seen2 = ws_seen.clone();
+    let dialog_answered = Arc::new(AtomicBool::new(false));
+    let dialog_answered2 = dialog_answered.clone();
     std::thread::spawn(move || {
         for s in listener.incoming() {
             let Ok(stream) = s else { break };
             let seen = ws_seen2.clone();
-            std::thread::spawn(move || serve(stream, port, seen));
+            let answered = dialog_answered2.clone();
+            std::thread::spawn(move || serve(stream, port, seen, answered, dialog));
         }
     });
-    (url, ws_seen)
+    (url, ws_seen, dialog_answered)
 }
 
 fn read_headers(stream: &mut TcpStream) -> (String, Vec<(String, String)>) {
@@ -59,7 +69,7 @@ fn http_json(stream: &mut TcpStream, body: &str) {
     let _ = stream.write_all(resp.as_bytes());
 }
 
-fn serve(mut stream: TcpStream, port: u16, ws_seen: Arc<AtomicBool>) {
+fn serve(mut stream: TcpStream, port: u16, ws_seen: Arc<AtomicBool>, dialog_answered: Arc<AtomicBool>, dialog: bool) {
     let (request_line, headers) = read_headers(&mut stream);
     let path = request_line.split_whitespace().nth(1).unwrap_or("/");
     if path.starts_with("/json/version") {
@@ -87,14 +97,15 @@ fn serve(mut stream: TcpStream, port: u16, ws_seen: Arc<AtomicBool>) {
         let accept = ws_accept(&key);
         let resp = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
         let _ = stream.write_all(resp.as_bytes());
-        serve_ws(&mut stream);
+        serve_ws(&mut stream, dialog_answered, dialog);
         ws_seen.store(true, Ordering::Relaxed);
         return;
     }
     let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
 }
 
-fn ws_accept(key: &str) -> String {
+/// The `Sec-WebSocket-Accept` a stand-in server answers `key` with (RFC 6455 fixes SHA-1 here).
+pub(crate) fn ws_accept(key: &str) -> String {
     use base64::Engine as _;
     use sha1::{Digest, Sha1};
     let mut h = Sha1::new();
@@ -154,8 +165,9 @@ fn ws_write(stream: &mut TcpStream, text: &str) {
     let _ = stream.write_all(&frame);
 }
 
-fn serve_ws(stream: &mut TcpStream) {
+fn serve_ws(stream: &mut TcpStream, dialog_answered: Arc<AtomicBool>, dialog: bool) {
     let bundle = craft_anything_testkit::electron::WEBPACK_BUNDLE;
+    let mut dialog_sent = false;
     while let Some(msg) = ws_read(stream) {
         let req: Value = match serde_json::from_str(&msg) {
             Ok(v) => v,
@@ -163,6 +175,9 @@ fn serve_ws(stream: &mut TcpStream) {
         };
         let id = req.get("id").and_then(Value::as_u64).unwrap_or(0);
         let method = req.get("method").and_then(Value::as_str).unwrap_or("").to_string();
+        if method == "Page.handleJavaScriptDialog" {
+            dialog_answered.store(true, Ordering::Relaxed);
+        }
         // Reply to the command.
         let result = match method.as_str() {
             "DOM.getDocument" => json!({"root": {"nodeId": 1, "nodeType": 9, "nodeName": "#document", "children": [
@@ -177,6 +192,13 @@ fn serve_ws(stream: &mut TcpStream) {
                 {"url": "https://user:pw@app.test/assets/main.js", "type": "Script", "mimeType": "application/javascript"}
             ]}}),
             "Page.captureScreenshot" => json!({"data": tiny_png_b64()}),
+            "Profiler.takePreciseCoverage" => {
+                let scripts: Vec<Value> = ["a", "b", "c"]
+                    .iter()
+                    .map(|n| json!({"scriptId": n, "url": format!("https://app.test/{n}.js"), "functions": [{"isBlockCoverage": false, "ranges": [{"count": 1}]}]}))
+                    .collect();
+                json!({"result": scripts})
+            }
             "Debugger.getScriptSource" => json!({"scriptSource": bundle}),
             "Network.getResponseBody" => json!({"body": "{\"id\":1,\"secret\":\"x\"}", "base64Encoded": false}),
             // One accessible element: a button named "Sign in".
@@ -198,6 +220,11 @@ fn serve_ws(stream: &mut TcpStream) {
             _ => json!({}),
         };
         ws_write(stream, &json!({"id": id, "result": result}).to_string());
+        // One page-opened confirm after Page.enable, which is what delivers the dialog event.
+        if dialog && !dialog_sent && method == "Page.enable" {
+            dialog_sent = true;
+            ws_write(stream, &json!({"method": "Page.javascriptDialogOpening", "params": {"type": "confirm", "message": "Delete everything?"}}).to_string());
+        }
         // A navigation brings one event of every family the walkthrough can record, and a request.
         if method == "Page.navigate" {
             for ev in [
@@ -237,6 +264,117 @@ fn serve_ws(stream: &mut TcpStream) {
             }}).to_string());
         }
     }
+}
+
+/// Wait briefly for the fake server to read the answer the client sent.
+fn wait_answered(flag: &AtomicBool) -> bool {
+    for _ in 0..100 {
+        if flag.load(Ordering::Relaxed) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    false
+}
+
+#[test]
+fn web_page_show_answers_a_page_dialog_and_reports_it() {
+    let (url, _ws_seen, answered) = fake_cdp_with_dialogs(true);
+    let e = Engine::new(crate::testing::session());
+    let v = call(&e, "web_page_show", json!({"cdp_endpoint": url, "watch_ms": 100})).unwrap();
+    assert_eq!(v["result"]["dialogs"], json!([{"type": "confirm", "message": "Delete everything?", "answered": "dismissed"}]));
+    assert!(v["summary"].as_str().unwrap().contains("confirm question"), "{}", v["summary"]);
+    assert!(wait_answered(&answered), "the page's confirm must be answered so the page can go on");
+}
+
+#[test]
+fn a_walkthrough_answers_a_page_dialog_and_reports_it() {
+    let (url, _ws_seen, answered) = fake_cdp_with_dialogs(true);
+    let e = Engine::new(crate::testing::session());
+    let v = e
+        .call(
+            "web_walkthrough_record",
+            json!({"cdp_endpoint": url, "actions": [{"kind": "wait", "ms": 1}]}),
+            CallOptions::new(Caller::Mcp).with_consent(crate::Consent::Granted),
+        )
+        .map(|o| o.to_json())
+        .unwrap();
+    assert_eq!(v["result"]["dialogs"], json!([{"type": "confirm", "message": "Delete everything?", "answered": "dismissed"}]));
+    assert!(v["summary"].as_str().unwrap().contains("confirm question"), "{}", v["summary"]);
+    assert!(wait_answered(&answered), "the page's confirm must be answered so the page can go on");
+}
+
+#[test]
+fn coverage_answers_a_page_dialog_and_reports_it() {
+    let (url, _ws_seen, answered) = fake_cdp_with_dialogs(true);
+    let e = Engine::new(crate::testing::session());
+    let v = e
+        .call("web_coverage_measure", json!({"cdp_endpoint": url, "watch_ms": 1}), CallOptions::new(Caller::Mcp).with_consent(crate::Consent::Granted))
+        .map(|o| o.to_json())
+        .unwrap();
+    assert_eq!(v["result"]["dialogs"], json!([{"type": "confirm", "message": "Delete everything?", "answered": "dismissed"}]));
+    assert!(v["summary"].as_str().unwrap().contains("confirm question"), "{}", v["summary"]);
+    assert!(wait_answered(&answered), "the page's confirm must be answered so the page can go on");
+}
+
+#[test]
+fn listeners_report_a_page_dialog() {
+    let (url, _ws_seen, answered) = fake_cdp_with_dialogs(true);
+    let e = Engine::new(crate::testing::session());
+    let v = call(&e, "web_listeners_list", json!({"cdp_endpoint": url, "selector": "button"})).unwrap();
+    assert_eq!(v["result"]["dialogs"], json!([{"type": "confirm", "message": "Delete everything?", "answered": "dismissed"}]));
+    assert!(v["summary"].as_str().unwrap().contains("confirm question"), "{}", v["summary"]);
+    assert!(wait_answered(&answered), "the page's confirm must be answered so the page can go on");
+}
+
+#[test]
+fn module_trace_reports_a_page_dialog() {
+    let (url, _ws_seen, answered) = fake_cdp_with_dialogs(true);
+    let e = Engine::new(crate::testing::session());
+    let v = call(&e, "web_modules_trace", json!({"cdp_endpoint": url, "watch_ms": 50})).unwrap();
+    assert_eq!(v["result"]["dialogs"], json!([{"type": "confirm", "message": "Delete everything?", "answered": "dismissed"}]));
+    assert!(v["summary"].as_str().unwrap().contains("confirm question"), "{}", v["summary"]);
+    assert!(wait_answered(&answered), "the page's confirm must be answered so the page can go on");
+}
+
+#[test]
+fn bundle_analysis_answers_a_page_dialog_and_reports_it() {
+    let (url, _ws_seen, answered) = fake_cdp_with_dialogs(true);
+    let e = Engine::new(crate::testing::session());
+    let v = call(&e, "web_page_js_analyze", json!({"cdp_endpoint": url, "watch_ms": 100})).unwrap();
+    assert_eq!(v["result"]["dialogs"], json!([{"type": "confirm", "message": "Delete everything?", "answered": "dismissed"}]));
+    assert!(v["summary"].as_str().unwrap().contains("confirm question"), "{}", v["summary"]);
+    assert!(wait_answered(&answered), "the page's confirm must be answered so the page can go on");
+}
+
+#[test]
+fn page_watch_answers_a_page_dialog_and_reports_it() {
+    let (url, _ws_seen, answered) = fake_cdp_with_dialogs(true);
+    let e = Engine::new(crate::testing::session());
+    let v = call(&e, "web_page_watch", json!({"cdp_endpoint": url, "watch_ms": 100})).unwrap();
+    assert_eq!(v["result"]["dialogs"], json!([{"type": "confirm", "message": "Delete everything?", "answered": "dismissed"}]));
+    assert!(v["summary"].as_str().unwrap().contains("confirm question"), "{}", v["summary"]);
+    assert!(wait_answered(&answered), "the page's confirm must be answered so the page can go on");
+}
+
+#[test]
+fn webmcp_discovery_answers_a_page_dialog_and_reports_it() {
+    let (url, _ws_seen, answered) = fake_cdp_with_dialogs(true);
+    let e = Engine::new(crate::testing::session());
+    let v = call(&e, "web_mcp_tools_list", json!({"cdp_endpoint": url, "watch_ms": 10})).unwrap();
+    assert_eq!(v["result"]["dialogs"], json!([{"type": "confirm", "message": "Delete everything?", "answered": "dismissed"}]));
+    assert!(v["summary"].as_str().unwrap().contains("confirm question"), "{}", v["summary"]);
+    assert!(wait_answered(&answered), "the page's confirm must be answered so the page can go on");
+}
+
+#[test]
+fn screenshot_answers_a_page_dialog_and_reports_it() {
+    let (url, _ws_seen, answered) = fake_cdp_with_dialogs(true);
+    let e = Engine::new(crate::testing::session());
+    let v = call(&e, "web_page_screenshot_take", json!({"cdp_endpoint": url})).unwrap();
+    assert_eq!(v["result"]["dialogs"], json!([{"type": "confirm", "message": "Delete everything?", "answered": "dismissed"}]));
+    assert!(v["summary"].as_str().unwrap().contains("confirm question"), "{}", v["summary"]);
+    assert!(wait_answered(&answered), "the page's confirm must be answered so the page can go on");
 }
 
 /// A 1×1 transparent PNG, base64 (for screenshot tests).
@@ -336,6 +474,10 @@ fn walkthrough_keeps_requested_network_content_redacted() {
     assert_eq!(req["response_header_values"]["set-cookie"], "«redacted»");
     assert_eq!(req["response_body"]["text"], "{\"id\":1,\"secret\":\"x\"}");
     assert_eq!(req["response_body"]["sha256"].as_str().unwrap().len(), 64);
+    let bodies = &v["result"]["network"]["response_bodies"];
+    assert_eq!(bodies["kept"], bodies["requests"], "{bodies}");
+    assert_eq!((bodies["past_cap"].as_u64(), bodies["after_deadline"].as_u64(), bodies["unreadable"].as_u64()), (Some(0), Some(0), Some(0)), "{bodies}");
+    assert!(!v["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "response_bodies_partial"));
 
     let err = run(json!({"capture_network": false, "keep_bodies": {"response_body": true}})).unwrap_err();
     assert!(err.message.contains("capture_network"), "{}", err.message);
@@ -522,6 +664,24 @@ fn inspect_page_minimises_and_redacts() {
 }
 
 #[test]
+fn skipped_kept_bodies_become_a_limitation() {
+    use super::kept_body_limitation;
+    let tally = |kept: u64, past_cap: u64, after_deadline: u64, unreadable: u64| {
+        json!({"response_bodies": {"requests": kept + past_cap + after_deadline + unreadable, "kept": kept,
+            "past_cap": past_cap, "after_deadline": after_deadline, "unreadable": unreadable}})
+    };
+    let l = kept_body_limitation(&tally(200, 48, 0, 0)).unwrap();
+    assert_eq!(l.code, "response_bodies_partial");
+    assert!(l.message.contains("200 of 248 requests kept a response body"), "{}", l.message);
+    assert!(l.message.contains("48 past the first 200 requests"), "{}", l.message);
+    let l = kept_body_limitation(&tally(10, 0, 3, 2)).unwrap();
+    assert!(l.message.contains("3 after the run's deadline and 2 whose body the browser couldn't return"), "{}", l.message);
+    assert!(kept_body_limitation(&tally(2, 0, 0, 0)).is_none());
+    assert!(kept_body_limitation(&json!({})).is_none(), "no tally when bodies weren't asked for");
+    assert!(kept_body_limitation(&Value::Null).is_none());
+}
+
+#[test]
 fn analyze_bundle_reuses_js_engine() {
     let (url, _) = fake_cdp();
     let e = Engine::new(crate::testing::session());
@@ -684,6 +844,8 @@ fn the_checker_agrees_with_what_the_recorder_refuses() {
         json!({"actions": [ok_goto], "capture": {"events": ["no_such_family"]}}),
         json!({"actions": [ok_goto], "keep_bodies": {"request_body": true}, "capture_network": false}),
         json!({"actions": [ok_goto], "storage": {"cookies": [{"url": "ftp://x", "name": "a", "value": "b"}]}}),
+        json!({"actions": [ok_goto], "timeout_secs": 0}),
+        json!({"actions": [ok_goto], "timeout_secs": 601}),
         // Refused at the step, after those before it ran.
         json!({"actions": [{"kind": "goto", "url": "example.com"}]}),
         json!({"actions": [ok_goto, {"kind": "click"}]}),
@@ -913,4 +1075,125 @@ fn the_recorder_refuses_a_bad_script_before_it_needs_a_browser() {
     ] {
         assert_eq!(walkthrough(&e, bad).unwrap_err().code, ErrorCode::BadInput);
     }
+}
+
+/// #331: `limit: 0` showed one script but recorded none examined; a page shows at least one, and
+/// what it examined is what it shows.
+#[test]
+fn coverage_records_the_scripts_it_shows() {
+    let (url, _) = fake_cdp();
+    let e = Engine::new(crate::testing::session());
+    let run = |offset: u64, limit: u64| {
+        e.call(
+            "web_coverage_measure",
+            json!({"cdp_endpoint": url, "watch_ms": 1, "offset": offset, "limit": limit}),
+            CallOptions::new(Caller::Mcp).with_consent(crate::Consent::Granted),
+        )
+        .map(|o| o.to_json())
+        .unwrap()
+    };
+    for (offset, limit, shown) in [(0, 0, 1), (0, 1, 1), (1, 1, 1), (2, 5, 1), (0, 500, 3)] {
+        let v = run(offset, limit);
+        assert_eq!(v["result"]["scripts_total"], 3, "{v}");
+        assert_eq!(v["result"]["scripts"].as_array().map(Vec::len), Some(shown), "{offset}/{limit}");
+        assert_eq!(v["coverage"]["examined"], shown, "{offset}/{limit}");
+    }
+}
+
+/// A loopback server that answers every GET with `body` and records the request paths.
+fn map_server(body: &'static str) -> (String, Arc<craft_anything_platform::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let seen = Arc::new(craft_anything_platform::sync::Mutex::new(Vec::new()));
+    let seen2 = seen.clone();
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let Ok(mut stream) = s else { break };
+            let (line, _) = read_headers(&mut stream);
+            seen2.lock().unwrap().push(line.split_whitespace().nth(1).unwrap_or("").to_string());
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    (origin, seen)
+}
+
+#[test]
+fn same_origin_loopback_source_maps_are_fetched() {
+    const MAP: &str =
+        r#"{"version":3,"file":"app.js","sources":["src/original.js"],"sourcesContent":["export const answer = 42;\n"],"names":[],"mappings":"AAAA"}"#;
+    let (origin, seen) = map_server(MAP);
+    // The CDP endpoint is a different loopback port from the page's origin, as in a real browser.
+    let (cdp_url, _) = fake_cdp();
+    let browser = super::Browser::attached(&super::cdp::parse_endpoint(&cdp_url).unwrap(), "chrome", "1");
+    let dl = super::Deadline::new(std::time::Duration::from_secs(10), crate::tool::CancelToken::default());
+    let script = format!("{origin}/relative.js");
+
+    let abs = super::resolve_source_map(&browser, &format!("{origin}/app.js.map"), &script, &dl);
+    assert_eq!(abs["fetched"], true, "{abs}");
+    assert_eq!(abs["bytes"], MAP.len(), "{abs}");
+    let rel = super::resolve_source_map(&browser, "app.js.map", &script, &dl);
+    assert_eq!(rel["fetched"], true, "{rel}");
+    assert_eq!(rel["bytes"], MAP.len(), "{rel}");
+    assert_eq!(*seen.lock().unwrap(), vec!["/app.js.map".to_string(), "/app.js.map".to_string()]);
+
+    // Another port, another host, or a remote https map is never requested.
+    let (other, other_seen) = map_server(MAP);
+    for declared in [format!("{other}/app.js.map"), "https://example.com/app.js.map".to_string(), "//example.com/app.js.map".to_string()] {
+        let v = super::resolve_source_map(&browser, &declared, &script, &dl);
+        assert_eq!(v["fetched"], false, "{declared}: {v}");
+    }
+    let remote = super::resolve_source_map(&browser, "app.js.map", "https://example.com/app.js", &dl);
+    assert_eq!(remote["fetched"], false, "{remote}");
+    assert!(other_seen.lock().unwrap().is_empty());
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+/// #1811: a JSON response with no outline is said to be unread, not taken as a response with no
+/// body; when every JSON response got one there is nothing to say.
+#[test]
+fn a_missing_json_outline_is_said_in_the_evidence() {
+    // Each reason a JSON response got no outline is named with its own count, so a response whose
+    // body couldn't be read isn't said to be past the cap.
+    let partial = json!({"network": {"json_outlines": {
+        "json_responses": 60, "json_outlines": 39,
+        "json_outlines_past_cap": 0, "json_outlines_after_deadline": 0, "json_outlines_unreadable": 21,
+    }}});
+    let limitation = super::json_outline_limitation(&partial).expect("39 of 60 went unread");
+    assert_eq!(limitation.code, "json_outlines_partial");
+    assert!(limitation.message.contains("39 of 60"), "{}", limitation.message);
+    assert!(limitation.message.contains("21 whose body couldn't be read as JSON"), "{}", limitation.message);
+    assert!(!limitation.message.contains("past the first"), "{}", limitation.message);
+    let mixed = json!({"network": {"json_outlines": {
+        "json_responses": 250, "json_outlines": 150,
+        "json_outlines_past_cap": 50, "json_outlines_after_deadline": 0, "json_outlines_unreadable": 50,
+    }}});
+    let limitation = super::json_outline_limitation(&mixed).expect("150 of 250");
+    assert!(limitation.message.contains("past the first 200 JSON responses") && limitation.message.contains("and 50 whose"), "{}", limitation.message);
+    let all = json!({"network": {"json_outlines": {"json_responses": 39, "json_outlines": 39}}});
+    assert!(super::json_outline_limitation(&all).is_none());
+    // Outlines weren't asked for at all: nothing to report.
+    assert!(super::json_outline_limitation(&json!({"network": {"request_count": 3}})).is_none());
+}
+
+/// #1838: a recording written from the requests and answers a browser run kept is one a stand-in
+/// backend can be built from, with the ids in its paths read as templates.
+#[test]
+fn a_recording_written_from_a_run_builds_a_stand_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let har = dir.path().join("original.har");
+    let requests = [
+        json!({"method": "GET", "url": "https://api.example.test/v1/items/42", "status": 200, "mime_type": "application/json",
+               "response_body": {"state": "captured", "bytes": 11, "text": "{\"title\":1}"}}),
+        json!({"method": "GET", "url": "https://api.example.test/v1/items/77", "status": 200, "mime_type": "application/json",
+               "response_body": {"state": "captured", "bytes": 11, "text": "{\"title\":2}"}}),
+    ];
+    super::write_recording(&requests, &har).unwrap();
+    let written = std::fs::read_to_string(&har).unwrap();
+    assert!(written.contains("\"version\": \"1.2\"") && written.contains("/v1/items/42"), "{written}");
+    let e = Engine::new(crate::testing::session());
+    let out = call(&e, "web_standin_build", json!({"path": har, "output_dir": dir.path().join("standin")})).unwrap();
+    let routes = out["result"]["routes"].as_array().unwrap();
+    assert!(routes.iter().any(|r| r["template"] == "/v1/items/{id}"), "{}", out["result"]);
+    assert_eq!(out["result"]["routes_total"], 1, "{}", out["result"]);
 }

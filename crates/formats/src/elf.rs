@@ -1,17 +1,16 @@
 //! ELF details `object` leaves to us: program headers, the dynamic section, mitigations, and
 //! core-file notes (registers, signal, mapped files) for crash inspection.
 
-use crate::binary::{Arch, Binary};
+use crate::binary::{Arch, Binary, Export, Import, MAX_IMPORTS, MAX_SYMBOLS, Symbol, SymbolKind, demangle};
 use crate::bytes::Reader;
 use crate::{FormatError, hex_addr};
 use object::Object;
 use serde::Serialize;
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_PHDRS: usize = 4096;
-const MAX_DYN: usize = 8192;
 const MAX_NOTES: usize = 100_000;
+const MAX_FILE_MAPPINGS: usize = 65_536;
 
 /// Endian/class-aware reads over an ELF image.
 #[derive(Clone, Copy)]
@@ -51,136 +50,25 @@ impl<'a> E<'a> {
     }
 }
 
-/// One program header.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ProgramHeader {
-    pub kind: String,
-    pub flags: String,
-    pub offset: u64,
-    #[serde(with = "hex_addr")]
-    pub vaddr: u64,
-    pub file_size: u64,
-    pub mem_size: u64,
-    pub align: u64,
-    #[serde(skip)]
-    pub p_type: u32,
-    #[serde(skip)]
-    pub p_flags: u32,
-}
+pub use craft_elf::ProgramHeader;
+use craft_elf::{dynamic_tag_name as dyn_name, va_to_off};
 
-fn phdr_name(t: u32) -> String {
-    match t {
-        0 => "NULL".into(),
-        1 => "LOAD".into(),
-        2 => "DYNAMIC".into(),
-        3 => "INTERP".into(),
-        4 => "NOTE".into(),
-        5 => "SHLIB".into(),
-        6 => "PHDR".into(),
-        7 => "TLS".into(),
-        0x6474_e550 => "GNU_EH_FRAME".into(),
-        0x6474_e551 => "GNU_STACK".into(),
-        0x6474_e552 => "GNU_RELRO".into(),
-        0x6474_e553 => "GNU_PROPERTY".into(),
-        0x7000_0001 => "ARM_EXIDX".into(),
-        other => format!("{other:#x}"),
-    }
-}
-
-fn perm_string(f: u32) -> String {
-    format!("{}{}{}", if f & 4 != 0 { 'r' } else { '-' }, if f & 2 != 0 { 'w' } else { '-' }, if f & 1 != 0 { 'x' } else { '-' })
-}
-
-/// The program headers of an ELF file.
+/// The program headers of an ELF file, preserving the app's error contract.
 pub fn program_headers(data: &[u8]) -> Result<Vec<ProgramHeader>, FormatError> {
-    let e = E::new(data)?;
-    let (phoff, phentsize, phnum) = if e.is64 { (e.u64(32), e.u16(54), e.u16(56)) } else { (e.u32(28).map(u64::from), e.u16(42), e.u16(44)) };
-    let phoff = usize::try_from(phoff.ok_or_else(|| FormatError::Truncated("ELF header".into()))?).map_err(|_| FormatError::Malformed("phoff".into()))?;
-    let phentsize = usize::from(phentsize.unwrap_or(0));
-    let phnum = usize::from(phnum.unwrap_or(0)).min(MAX_PHDRS);
-    let min = if e.is64 { 56 } else { 32 };
-    if phnum > 0 && phentsize < min {
-        return Err(FormatError::Malformed("program header entry too small".into()));
-    }
-    let mut out = Vec::new();
-    for i in 0..phnum {
-        let Some(o) = i.checked_mul(phentsize).and_then(|x| x.checked_add(phoff)) else { break };
-        let ph = if e.is64 {
-            (e.u32(o), e.u32(o + 4), e.u64(o + 8), e.u64(o + 16), e.u64(o + 32), e.u64(o + 40), e.u64(o + 48))
-        } else {
-            (
-                e.u32(o),
-                e.u32(o + 24),
-                e.u32(o + 4).map(u64::from),
-                e.u32(o + 8).map(u64::from),
-                e.u32(o + 16).map(u64::from),
-                e.u32(o + 20).map(u64::from),
-                e.u32(o + 28).map(u64::from),
-            )
-        };
-        let (Some(t), Some(f), Some(off), Some(va), Some(fs), Some(ms), Some(al)) = ph else { break };
-        out.push(ProgramHeader {
-            kind: phdr_name(t),
-            flags: perm_string(f),
-            offset: off,
-            vaddr: va,
-            file_size: fs,
-            mem_size: ms,
-            align: al,
-            p_type: t,
-            p_flags: f,
-        });
-    }
-    Ok(out)
+    craft_elf::program_headers(data).map_err(|error| match error {
+        craft_elf::ElfError::Truncated(context) => FormatError::Truncated(context.into()),
+        craft_elf::ElfError::Malformed(context) => FormatError::Malformed(context),
+    })
 }
 
-fn dyn_name(tag: u64) -> String {
-    match tag {
-        0 => "NULL",
-        1 => "NEEDED",
-        2 => "PLTRELSZ",
-        3 => "PLTGOT",
-        4 => "HASH",
-        5 => "STRTAB",
-        6 => "SYMTAB",
-        7 => "RELA",
-        8 => "RELASZ",
-        9 => "RELAENT",
-        10 => "STRSZ",
-        11 => "SYMENT",
-        12 => "INIT",
-        13 => "FINI",
-        14 => "SONAME",
-        15 => "RPATH",
-        16 => "SYMBOLIC",
-        17 => "REL",
-        18 => "RELSZ",
-        19 => "RELENT",
-        20 => "PLTREL",
-        21 => "DEBUG",
-        22 => "TEXTREL",
-        23 => "JMPREL",
-        24 => "BIND_NOW",
-        25 => "INIT_ARRAY",
-        26 => "FINI_ARRAY",
-        27 => "INIT_ARRAYSZ",
-        28 => "FINI_ARRAYSZ",
-        29 => "RUNPATH",
-        30 => "FLAGS",
-        0x6fff_fef5 => "GNU_HASH",
-        0x6fff_fffb => "FLAGS_1",
-        0x6fff_fff0 => "VERSYM",
-        0x6fff_fffe => "VERNEED",
-        0x6fff_ffff => "VERNEEDNUM",
-        _ => return format!("{tag:#x}"),
-    }
-    .into()
+fn dynamic_entries(e: &E<'_>, phdrs: &[ProgramHeader]) -> Vec<(u64, u64)> {
+    // E::new already validated the same immutable ELF ident.
+    craft_elf::dynamic_entries(e.r.data(), phdrs).unwrap_or_default()
 }
 
-/// Map a virtual address to a file offset using PT_LOAD headers.
-fn va_to_off(phdrs: &[ProgramHeader], va: u64) -> Option<u64> {
-    phdrs.iter().filter(|p| p.p_type == 1).find(|p| va >= p.vaddr && va - p.vaddr < p.file_size).and_then(|p| p.offset.checked_add(va - p.vaddr))
-}
+#[cfg(test)]
+#[path = "elf_legacy.rs"]
+mod legacy;
 
 /// Add ELF facts to a parsed binary: image base, interpreter, needed libraries, RELRO, NX, PIE.
 pub fn enrich(data: &[u8], file: &object::File<'_>, b: &mut Binary) {
@@ -196,25 +84,18 @@ pub fn enrich(data: &[u8], file: &object::File<'_>, b: &mut Binary) {
     if let Some(base) = phdrs.iter().filter(|p| p.p_type == 1).map(|p| p.vaddr).min() {
         b.image_base = base;
     }
-    // Dynamic section.
-    let mut dyns: Vec<(u64, u64)> = Vec::new();
-    if let Some(d) = phdrs.iter().find(|p| p.p_type == 2) {
-        let ent = 2 * e.word_size();
-        let n = usize::try_from(d.file_size).unwrap_or(0) / ent.max(1);
-        let start = usize::try_from(d.offset).unwrap_or(usize::MAX);
-        for i in 0..n.min(MAX_DYN) {
-            let Some(o) = start.checked_add(i * ent) else { break };
-            let (Some(tag), Some(val)) = (e.word(o), e.word(o + e.word_size())) else { break };
-            if tag == 0 {
-                break;
-            }
-            dyns.push((tag, val));
-        }
-    }
+    let dyns = dynamic_entries(&e, &phdrs);
     let strtab = dyns.iter().find(|(t, _)| *t == 5).and_then(|(_, v)| va_to_off(&phdrs, *v));
+    let strsz = dyns.iter().find(|(t, _)| *t == DT_STRSZ).map(|(_, size)| *size);
     let dstr = |v: u64| -> Option<String> {
         let off = usize::try_from(strtab?.checked_add(v)?).ok()?;
-        e.r.cstr(off, 4096)
+        let Some(size) = strsz else { return e.r.cstr(off, 4096) };
+        let left = usize::try_from(size.checked_sub(v)?).unwrap_or(usize::MAX);
+        let rest = data.get(off..)?;
+        let window = rest.get(..left.min(rest.len()).min(4096))?;
+        // Keep the existing preview cap for long names, but never continue into the next table.
+        let end = window.iter().position(|&b| b == 0).or_else(|| (window.len() == 4096 && left > 4096).then_some(4096))?;
+        Some(String::from_utf8_lossy(window.get(..end)?).into_owned())
     };
     let mut flags = 0u64;
     let mut flags1 = 0u64;
@@ -296,6 +177,55 @@ pub fn enrich(data: &[u8], file: &object::File<'_>, b: &mut Binary) {
         "dt_flags": format!("{flags:#x}"),
         "dt_flags_1": format!("{flags1:#x}"),
     });
+    // Other sections may survive after the dynamic-symbol section was removed.
+    if file.dynamic_symbols().next().is_none()
+        && let Some(ds) = segment_dynamic_symbols(data, &e)
+    {
+        add_dynamic_symbols(b, ds);
+    }
+}
+
+/// Put symbols read from `PT_DYNAMIC` into the binary's symbols, imports and exports.
+fn add_dynamic_symbols(b: &mut Binary, ds: DynamicSymbols) {
+    b.warnings.extend(ds.warnings.into_iter().map(|w| format!("dynamic symbols: {w}")));
+    b.symbols_truncated |= ds.truncated;
+    let mut known: BTreeSet<(String, u64)> = b.symbols.iter().map(|s| (s.name.clone(), s.addr)).collect();
+    for (s, defined) in ds.exports.iter().map(|s| (s, true)).chain(ds.imports.iter().map(|s| (s, false))) {
+        if !known.insert((s.name.clone(), s.addr)) {
+            continue;
+        }
+        if b.symbols.len() >= MAX_SYMBOLS {
+            b.symbols_truncated = true;
+            break;
+        }
+        let kind = match s.kind {
+            "function" | "ifunc" => SymbolKind::Function,
+            "object" | "tls" | "common" => SymbolKind::Data,
+            _ => SymbolKind::Other,
+        };
+        b.symbols.push(Symbol {
+            name: s.name.clone(),
+            demangled: demangle(&s.name),
+            addr: s.addr,
+            size: s.size,
+            kind,
+            global: s.binding != "weak",
+            weak: s.binding == "weak",
+            defined,
+            dynamic: true,
+        });
+    }
+    let mut exports: BTreeSet<(String, u64)> = b.exports.iter().map(|s| (s.name.clone(), s.addr)).collect();
+    let room = MAX_IMPORTS.saturating_sub(b.exports.len());
+    b.exports.extend(ds.exports.iter().filter(|s| exports.insert((s.name.clone(), s.addr))).take(room).map(|s| Export { name: s.name.clone(), addr: s.addr }));
+    let mut imports: BTreeSet<(String, Option<String>)> = b.imports.iter().map(|s| (s.name.clone(), s.library.clone())).collect();
+    let room = MAX_IMPORTS.saturating_sub(b.imports.len());
+    b.imports.extend(ds.imports.into_iter().filter(|s| imports.insert((s.name.clone(), s.library.clone()))).take(room).map(|s| Import {
+        name: s.name,
+        library: s.library,
+        ordinal: None,
+        slot: None,
+    }));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -369,8 +299,11 @@ fn version_defs(e: &E<'_>, base: usize, strs: &[u8]) -> BTreeMap<u16, String> {
     out
 }
 
+/// Version needs by index: (name, library).
+type Needs = BTreeMap<u16, (String, String)>;
+
 /// Version needs: index → (name, library).
-fn version_needs(e: &E<'_>, base: usize, strs: &[u8]) -> BTreeMap<u16, (String, String)> {
+fn version_needs(e: &E<'_>, base: usize, strs: &[u8]) -> Needs {
     let mut out = BTreeMap::new();
     let mut pos = 0usize;
     let mut budget = MAX_VERSIONS;
@@ -408,30 +341,204 @@ fn version_needs(e: &E<'_>, base: usize, strs: &[u8]) -> BTreeMap<u16, (String, 
     out
 }
 
-/// Read `.dynsym` with its version tables. `None` when the file isn't ELF or has no named
-/// dynamic symbol section (a file with its section headers removed; use [`Binary`]'s lists then).
+/// Where the dynamic symbol table sits, as `PT_DYNAMIC` describes it (no section headers needed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynTable {
+    /// File offset of the symbol table.
+    pub symtab: u64,
+    /// How many entries it has.
+    pub count: u64,
+    /// File offset of the string table.
+    pub strtab: u64,
+    /// `DT_STRSZ`; 0 when the file doesn't say.
+    pub strsz: u64,
+    /// How `count` was found: `DT_HASH`, `DT_GNU_HASH` or `estimated`.
+    pub count_source: &'static str,
+}
+
+/// The result of [`dynamic_table`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DynTableScan {
+    pub table: Option<DynTable>,
+    pub warnings: Vec<String>,
+}
+
+const DT_HASH: u64 = 4;
+const DT_STRTAB: u64 = 5;
+const DT_SYMTAB: u64 = 6;
+const DT_STRSZ: u64 = 10;
+const DT_SYMENT: u64 = 11;
+const DT_GNU_HASH: u64 = 0x6fff_fef5;
+const DT_VERSYM: u64 = 0x6fff_fff0;
+const DT_VERDEF: u64 = 0x6fff_fffc;
+const DT_VERNEED: u64 = 0x6fff_fffe;
+/// Most symbols a `DT_GNU_HASH` chain walk counts.
+const MAX_HASH_SYMS: u64 = 4_000_000;
+
+/// How many symbols a `DT_GNU_HASH` table at file offset `off` covers: past the last bucket's
+/// start, to the end of its chain.
+fn gnu_hash_count(e: &E<'_>, off: u64) -> Option<u64> {
+    let o = usize::try_from(off).ok()?;
+    let nbuckets = u64::from(e.u32(o)?);
+    let symoffset = u64::from(e.u32(o.checked_add(4)?)?);
+    let bloom_size = u64::from(e.u32(o.checked_add(8)?)?);
+    if nbuckets > (1 << 24) || bloom_size > (1 << 24) {
+        return None;
+    }
+    let buckets = off.checked_add(16)?.checked_add(bloom_size.checked_mul(e.word_size() as u64)?)?;
+    let mut max = 0u64;
+    for i in 0..nbuckets {
+        let b = u64::from(e.u32(usize::try_from(buckets.checked_add(i * 4)?).ok()?)?);
+        max = max.max(b);
+    }
+    if max < symoffset {
+        return Some(symoffset);
+    }
+    let chains = buckets.checked_add(nbuckets * 4)?;
+    let mut idx = max;
+    loop {
+        let v = e.u32(usize::try_from(chains.checked_add(idx.checked_sub(symoffset)?.checked_mul(4)?)?).ok()?)?;
+        idx = idx.checked_add(1)?;
+        if v & 1 == 1 || idx > MAX_HASH_SYMS {
+            return Some(idx);
+        }
+    }
+}
+
+/// Find the dynamic symbol table through `PT_DYNAMIC`: `DT_SYMTAB` and `DT_STRTAB`, with the
+/// entry count from `DT_HASH`, else `DT_GNU_HASH`, else estimated from where the string table
+/// starts (with a warning). For images whose section headers were removed.
+pub fn dynamic_table(data: &[u8]) -> DynTableScan {
+    let mut scan = DynTableScan::default();
+    let Ok(e) = E::new(data) else { return scan };
+    let Ok(phdrs) = program_headers(data) else { return scan };
+    let dynv = dynamic_entries(&e, &phdrs);
+    let get = |tag: u64| dynv.iter().find(|(t, _)| *t == tag).map(|(_, v)| *v);
+    let (Some(symtab), Some(strtab)) = (get(DT_SYMTAB).and_then(|v| va_to_off(&phdrs, v)), get(DT_STRTAB).and_then(|v| va_to_off(&phdrs, v))) else {
+        return scan;
+    };
+    let sym_size = e.sym_size();
+    let syment = get(DT_SYMENT).unwrap_or(sym_size);
+    if syment != sym_size {
+        scan.warnings.push(format!("unexpected DT_SYMENT {syment}"));
+        return scan;
+    }
+    let mut found: Option<(u64, &'static str)> = None;
+    if let Some(n) = get(DT_HASH).and_then(|v| va_to_off(&phdrs, v)).and_then(|o| usize::try_from(o).ok()).and_then(|o| e.u32(o.checked_add(4)?)) {
+        found = Some((u64::from(n), "DT_HASH"));
+    }
+    if found.is_none()
+        && let Some(n) = get(DT_GNU_HASH).and_then(|v| va_to_off(&phdrs, v)).and_then(|o| gnu_hash_count(&e, o))
+    {
+        found = Some((n, "DT_GNU_HASH"));
+    }
+    if found.is_none() && strtab > symtab {
+        found = Some(((strtab - symtab) / sym_size, "estimated"));
+        scan.warnings.push("no hash table: the symbol count was estimated from the table layout".into());
+    }
+    if let Some((count, count_source)) = found {
+        scan.table = Some(DynTable { symtab, count, strtab, strsz: get(DT_STRSZ).unwrap_or(0), count_source });
+    }
+    scan
+}
+
+/// One raw symbol table entry.
+struct RawSym {
+    name: u32,
+    info: u8,
+    other: u8,
+    shndx: u16,
+    value: u64,
+    size: u64,
+}
+
+fn raw_sym(e: &E<'_>, at: usize) -> Option<RawSym> {
+    let f = |d: usize| at.checked_add(d);
+    Some(if e.is64 {
+        RawSym { name: e.u32(at)?, info: e.r.u8(f(4)?)?, other: e.r.u8(f(5)?)?, shndx: e.u16(f(6)?)?, value: e.u64(f(8)?)?, size: e.u64(f(16)?)? }
+    } else {
+        RawSym {
+            name: e.u32(at)?,
+            info: e.r.u8(f(12)?)?,
+            other: e.r.u8(f(13)?)?,
+            shndx: e.u16(f(14)?)?,
+            value: u64::from(e.u32(f(4)?)?),
+            size: u64::from(e.u32(f(8)?)?),
+        }
+    })
+}
+
+impl E<'_> {
+    /// Bytes in one symbol table entry.
+    fn sym_size(&self) -> u64 {
+        if self.is64 { 24 } else { 16 }
+    }
+}
+
+/// Read `.dynsym` with its version tables; with no such section, the table `PT_DYNAMIC` points
+/// at, with its version tables. `None` when the file isn't ELF or has neither.
 pub fn dynamic_symbols(data: &[u8], b: &Binary) -> Option<DynamicSymbols> {
     let e = E::new(data).ok()?;
-    let syms = section_bytes(data, b, ".dynsym")?;
-    let strs = section_bytes(data, b, ".dynstr")?;
+    let ent = usize::try_from(e.sym_size()).ok()?;
+    let (Some(syms), Some(strs)) = (section_bytes(data, b, ".dynsym"), section_bytes(data, b, ".dynstr")) else {
+        return segment_dynamic_symbols(data, &e);
+    };
     let off_of = |name: &str| b.sections.iter().find(|s| s.name == name).and_then(|s| s.file_offset).and_then(|o| usize::try_from(o).ok());
-    let defs = off_of(".gnu.version_d").map(|o| version_defs(&e, o, strs)).unwrap_or_default();
-    let needs = off_of(".gnu.version_r").map(|o| version_needs(&e, o, strs)).unwrap_or_default();
-    let versym = off_of(".gnu.version");
+    let defs = section_bytes(data, b, ".gnu.version_d").map(|bytes| version_defs(&E { r: Reader::new(bytes), ..e }, 0, strs)).unwrap_or_default();
+    let needs = section_bytes(data, b, ".gnu.version_r").map(|bytes| version_needs(&E { r: Reader::new(bytes), ..e }, 0, strs)).unwrap_or_default();
+    let versym = section_bytes(data, b, ".gnu.version");
     let syms_off = off_of(".dynsym")?;
-    let ent = if e.is64 { 24usize } else { 16 };
-    let count = syms.len() / ent;
     let mut out = DynamicSymbols::default();
+    read_dynsyms(&e, (syms_off, syms.len() / ent), strs, versym, &defs, &needs, &mut out);
+    Some(out)
+}
+
+/// [`dynamic_symbols`] for a file without section headers.
+fn segment_dynamic_symbols(data: &[u8], e: &E<'_>) -> Option<DynamicSymbols> {
+    let scan = dynamic_table(data);
+    let t = scan.table?;
+    let phdrs = program_headers(data).ok()?;
+    let dynv = dynamic_entries(e, &phdrs);
+    let off_of = |tag: u64| dynv.iter().find(|(t, _)| *t == tag).and_then(|(_, v)| va_to_off(&phdrs, *v)).and_then(|o| usize::try_from(o).ok());
+    // A string table with no DT_STRSZ runs to the end of the file (each name is capped).
+    let strs = data.get(usize::try_from(t.strtab).ok()?..)?;
+    let strs = if t.strsz == 0 { strs } else { strs.get(..usize::try_from(t.strsz).unwrap_or(usize::MAX).min(strs.len()))? };
+    let defs = off_of(DT_VERDEF).map(|o| version_defs(e, o, strs)).unwrap_or_default();
+    let needs = off_of(DT_VERNEED).map(|o| version_needs(e, o, strs)).unwrap_or_default();
+    let ent = usize::try_from(e.sym_size()).ok()?;
+    let symtab = usize::try_from(t.symtab).ok()?;
+    // The count comes from the file's own tables: only the entries that lie inside the file are read.
+    let room = data.len().saturating_sub(symtab) / ent;
+    let count = usize::try_from(t.count).unwrap_or(usize::MAX);
+    let mut out = DynamicSymbols { warnings: scan.warnings, ..DynamicSymbols::default() };
+    if count > room {
+        out.truncated = true;
+        out.warnings.push(format!("the symbol table ends early: {room} of {count} entries are in the file"));
+    }
+    read_dynsyms(e, (symtab, count.min(room)), strs, off_of(DT_VERSYM).and_then(|off| data.get(off..)), &defs, &needs, &mut out);
+    Some(out)
+}
+
+/// Read `count` symbols of the table at `syms_off` into `out`, naming each from `strs` and its
+/// version from the version tables.
+fn read_dynsyms(
+    e: &E<'_>,
+    (syms_off, count): (usize, usize),
+    strs: &[u8],
+    versym: Option<&[u8]>,
+    defs: &BTreeMap<u16, String>,
+    needs: &Needs,
+    out: &mut DynamicSymbols,
+) {
+    let ent = e.sym_size() as usize;
     if count > MAX_DYNSYMS {
         out.truncated = true;
         out.warnings.push(format!("only the first {MAX_DYNSYMS} of {count} dynamic symbols were read"));
     }
     for i in 0..count.min(MAX_DYNSYMS) {
-        let at = syms_off.checked_add(i.checked_mul(ent)?)?;
-        let (name, info, other, shndx, value, size) = if e.is64 {
-            (e.u32(at)?, e.r.u8(at + 4)?, e.r.u8(at + 5)?, e.u16(at + 6)?, e.u64(at + 8)?, e.u64(at + 16)?)
-        } else {
-            (e.u32(at)?, e.r.u8(at + 12)?, e.r.u8(at + 13)?, e.u16(at + 14)?, u64::from(e.u32(at + 4)?), u64::from(e.u32(at + 8)?))
+        let Some(RawSym { name, info, other, shndx, value, size }) = i.checked_mul(ent).and_then(|d| syms_off.checked_add(d)).and_then(|at| raw_sym(e, at))
+        else {
+            break;
         };
         let binding = match info >> 4 {
             1 => "global",
@@ -449,7 +556,7 @@ pub fn dynamic_symbols(data: &[u8], b: &Binary) -> Option<DynamicSymbols> {
             _ => "other",
         };
         let Some(text) = str_at(strs, name).filter(|t| !t.is_empty()) else { continue };
-        let index = versym.and_then(|v| v.checked_add(i.checked_mul(2)?)).and_then(|v| e.u16(v)).map(|v| v & 0x7fff);
+        let index = versym.and_then(|bytes| E { r: Reader::new(bytes), ..*e }.u16(i.checked_mul(2)?)).map(|v| v & 0x7fff);
         let defined = shndx != 0;
         let (version, library) = match index {
             Some(ix) if ix >= 2 => {
@@ -471,7 +578,6 @@ pub fn dynamic_symbols(data: &[u8], b: &Binary) -> Option<DynamicSymbols> {
             out.imports.push(row);
         }
     }
-    Some(out)
 }
 
 /// Name of an ELF dynamic relocation type.
@@ -753,16 +859,26 @@ pub fn parse_core(data: &[u8]) -> Result<CoreDump, FormatError> {
                         core.signal = Some(SigInfo { signo, name: signal_name(signo), code, errno, fault_addr: fault, meaning: signal_meaning(signo, code) });
                     }
                     0x4649_4c45 => {
-                        let count = usize::try_from(d.word(0).unwrap_or(0)).unwrap_or(0).min(65_536);
+                        let declared = d.word(0).unwrap_or(0);
+                        let count = usize::try_from(declared).unwrap_or(usize::MAX);
                         let page = d.word(ws).unwrap_or(4096);
                         let table = 2 * ws;
-                        let mut names_off = table.saturating_add(count.saturating_mul(3 * ws));
-                        for i in 0..count {
-                            let o = table + i * 3 * ws;
-                            let (Some(s), Some(en), Some(po)) = (d.word(o), d.word(o + ws), d.word(o + 2 * ws)) else { break };
-                            let path = d.r.cstr(names_off, 4096).unwrap_or_default();
-                            names_off = names_off.saturating_add(path.len() + 1);
-                            core.mapped_files.push(MappedFile { start: s, end: en, file_offset: po.saturating_mul(page), path });
+                        let names_off = count.checked_mul(3 * ws).and_then(|bytes| table.checked_add(bytes)).filter(|&off| off <= desc.len());
+                        if let Some(mut names_off) = names_off {
+                            if count > MAX_FILE_MAPPINGS {
+                                core.warnings.push(format!("NT_FILE lists {declared} mappings; reading the first {MAX_FILE_MAPPINGS}"));
+                            }
+                            for i in 0..count.min(MAX_FILE_MAPPINGS) {
+                                let o = table + i * 3 * ws;
+                                let (Some(s), Some(en), Some(po)) = (d.word(o), d.word(o + ws), d.word(o + 2 * ws)) else { break };
+                                let path = d.r.cstr(names_off, 4096).unwrap_or_default();
+                                let raw = desc.get(names_off..).unwrap_or_default();
+                                let consumed = raw.iter().position(|&byte| byte == 0).map_or(raw.len(), |end| end + 1);
+                                names_off = names_off.saturating_add(consumed);
+                                core.mapped_files.push(MappedFile { start: s, end: en, file_offset: po.saturating_mul(page), path });
+                            }
+                        } else {
+                            core.warnings.push("NT_FILE mapping table runs past the note; skipped its mappings".into());
                         }
                     }
                     6 => {
@@ -800,6 +916,22 @@ pub fn parse_core(data: &[u8]) -> Result<CoreDump, FormatError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn needed_names_must_fit_the_dynamic_string_table() {
+        let (mut data, _) = craft_anything_testkit::elf64(craft_anything_testkit::ElfArch::X86_64, true);
+        let header = program_headers(&data).unwrap().into_iter().find(|ph| ph.p_type == 2).unwrap();
+        let start = header.offset as usize;
+        let end = start + header.file_size as usize;
+        let size_entry = data[start..end].as_chunks::<16>().0.iter().position(|e| e[..8] == 10u64.to_le_bytes()).unwrap();
+        let size_at = start + size_entry * 16 + 8;
+        assert_eq!(crate::parse_binary(&data).unwrap().libraries, ["libc.so.6"]);
+        // The dependency starts at byte 6, with its NUL at byte 15.
+        for size in [6u64, 15] {
+            data[size_at..size_at + 8].copy_from_slice(&size.to_le_bytes());
+            assert!(crate::parse_binary(&data).unwrap().libraries.is_empty(), "DT_STRSZ={size}");
+        }
+    }
+
     #[test]
     fn a_string_stops_at_its_nul_or_the_cap() {
         assert_eq!(super::str_at(b"ab\0cd\0", 3).as_deref(), Some("cd"));
@@ -891,5 +1023,195 @@ mod tests {
         put(&mut d, dynamic + 8, &0x1001u64.to_le_bytes());
         let b = crate::parse_binary(&d).expect("the header and program headers are valid");
         assert!(b.libraries.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod sectionless_tests {
+    use super::*;
+    use crate::binary::SymbolKind;
+    use craft_anything_testkit::flutter::SymbolTable;
+    use craft_anything_testkit::sectionless::sectionless_elf;
+
+    const NAMES: [&str; 3] = ["inflate", "deflate", "adler32"];
+    const TABLES: [(SymbolTable, &str); 2] = [(SymbolTable::DynamicHash, "DT_HASH"), (SymbolTable::DynamicGnuHash, "DT_GNU_HASH")];
+
+    #[test]
+    fn symbols_come_from_the_dynamic_segment_in_every_class_and_byte_order() {
+        for (is64, big) in [(true, false), (false, false), (false, true), (true, true)] {
+            for (table, source) in TABLES {
+                let d = sectionless_elf(is64, big, &NAMES, table);
+                let b = crate::parse_binary(&d).unwrap();
+                assert!(b.sections.is_empty(), "{is64} {big}");
+                let scan = dynamic_table(&d);
+                let t = scan.table.unwrap();
+                assert_eq!((t.count, t.count_source), (5, source), "{is64} {big}");
+                assert!(scan.warnings.is_empty());
+                let funcs: Vec<_> = b.symbols.iter().filter(|s| s.defined && s.kind == SymbolKind::Function && s.dynamic).map(|s| s.name.as_str()).collect();
+                assert_eq!(funcs, NAMES, "{is64} {big} {source}");
+                let exports: Vec<_> = b.exports.iter().map(|e| e.name.as_str()).collect();
+                assert_eq!(exports, NAMES);
+                assert!(b.exports.iter().all(|e| e.addr != 0));
+                assert_eq!(b.imports.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["puts"]);
+                let ds = dynamic_symbols(&d, &b).unwrap();
+                assert_eq!((ds.exports.len(), ds.imports.len()), (3, 1));
+            }
+        }
+    }
+
+    #[test]
+    fn the_section_stripped_flutter_libraries_name_their_symbols() {
+        for (table, source) in TABLES {
+            let d = craft_anything_testkit::flutter::libapp_so(table);
+            let b = crate::parse_binary(&d).unwrap();
+            assert!(b.sections.is_empty());
+            assert_eq!(dynamic_table(&d).table.unwrap().count_source, source);
+            let mut names: Vec<_> = b.symbols.iter().filter(|s| s.dynamic && s.defined).map(|s| s.name.as_str()).collect();
+            names.sort_unstable();
+            assert_eq!(names, ["_kDartIsolateSnapshotData", "_kDartIsolateSnapshotInstructions", "_kDartVmSnapshotData", "_kDartVmSnapshotInstructions"]);
+            assert_eq!(b.exports.len(), 4);
+        }
+    }
+
+    #[test]
+    fn a_damaged_sectionless_file_never_panics() {
+        for (is64, big) in [(true, false), (false, true)] {
+            for (table, _) in TABLES {
+                let d = sectionless_elf(is64, big, &NAMES, table);
+                for sample in craft_anything_testkit::mutations(&d) {
+                    let _ = dynamic_table(&sample);
+                    if let Ok(b) = crate::parse_binary(&sample) {
+                        let _ = dynamic_symbols(&sample, &b);
+                    }
+                }
+                for n in (0..d.len()).step_by(7) {
+                    let _ = dynamic_table(&d[..n]);
+                    let _ = crate::parse_binary(&d[..n]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_symbol_count_past_the_end_of_the_file_reads_only_what_is_there() {
+        let mut d = sectionless_elf(true, false, &NAMES, SymbolTable::DynamicHash);
+        // Patch the DT_HASH table's nchain to the largest count.
+        let hash = {
+            let phdrs = program_headers(&d).unwrap();
+            let e = E::new(&d).unwrap();
+            let dynv = dynamic_entries(&e, &phdrs);
+            va_to_off(&phdrs, dynv.iter().find(|(tag, _)| *tag == DT_HASH).unwrap().1).unwrap() as usize
+        };
+        d[hash + 4..hash + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(dynamic_table(&d).table.unwrap().count, u64::from(u32::MAX));
+        let b = crate::parse_binary(&d).unwrap();
+        let ds = dynamic_symbols(&d, &b).unwrap();
+        assert!(ds.truncated && !ds.warnings.is_empty());
+        assert_eq!(ds.exports.len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod shared_parity {
+    use super::*;
+    fn compare(data: &[u8]) {
+        let old = legacy::program_headers(data);
+        let new = program_headers(data);
+        match (old, new) {
+            (Ok(old), Ok(new)) => {
+                assert_eq!(serde_json::to_value(&old).unwrap(), serde_json::to_value(&new).unwrap());
+                assert_eq!(old.iter().map(|p| (p.p_type, p.p_flags)).collect::<Vec<_>>(), new.iter().map(|p| (p.p_type, p.p_flags)).collect::<Vec<_>>());
+                assert_eq!(legacy::dynamic(data, &old), craft_elf::dynamic_entries(data, &new).unwrap());
+            }
+            (Err(old), Err(new)) => assert_eq!(format!("{old:?}"), format!("{new:?}")),
+            other => panic!("ELF parity mismatch: {other:?}"),
+        }
+    }
+    #[test]
+    fn shared_dynamic_count_termination_and_overflow_match() {
+        for class in [1u8, 2] {
+            for endian in [1u8, 2] {
+                let width = if class == 1 { 4 } else { 8 };
+                let mut data = vec![0; 64 + width * 2 * 70_000];
+                data[..4].copy_from_slice(b"\x7fELF");
+                data[4] = class;
+                data[5] = endian;
+                for i in 0..70_000 {
+                    data[64 + i * width * 2 + if endian == 1 { 0 } else { width - 1 }] = 1;
+                }
+                let old = legacy::ProgramHeader {
+                    kind: "DYNAMIC".into(),
+                    flags: "---".into(),
+                    offset: 64,
+                    vaddr: 0,
+                    file_size: (width * 2 * 70_000) as u64,
+                    mem_size: 0,
+                    align: 0,
+                    p_type: 2,
+                    p_flags: 0,
+                };
+                let new = ProgramHeader {
+                    kind: old.kind.clone(),
+                    flags: old.flags.clone(),
+                    offset: old.offset,
+                    vaddr: 0,
+                    file_size: old.file_size,
+                    mem_size: 0,
+                    align: 0,
+                    p_type: 2,
+                    p_flags: 0,
+                };
+                for (offset, size) in [(64, old.file_size), (u64::MAX, u64::MAX), (64, 3), (64, u64::MAX)] {
+                    let old = legacy::ProgramHeader { offset, file_size: size, ..old.clone() };
+                    let new = ProgramHeader { offset, file_size: size, ..new.clone() };
+                    assert_eq!(legacy::dynamic(&data, &[old]), dynamic_entries(&E::new(&data).unwrap(), &[new]));
+                }
+                assert_eq!(dynamic_entries(&E::new(&data).unwrap(), std::slice::from_ref(&new)).len(), 65_536);
+                data[64..64 + width].fill(0);
+                assert!(dynamic_entries(&E::new(&data).unwrap(), &[new]).is_empty());
+            }
+        }
+    }
+    #[test]
+    fn shared_header_errors_serialization_and_caps_match() {
+        for class in [1u8, 2] {
+            for endian in [1u8, 2] {
+                let mut data = vec![0; 64 + 56 * 5000];
+                data[..4].copy_from_slice(b"\x7fELF");
+                data[4] = class;
+                data[5] = endian;
+                let put16 = |data: &mut [u8], off: usize, v: u16| {
+                    data[off..off + 2].copy_from_slice(&if endian == 1 { v.to_le_bytes() } else { v.to_be_bytes() });
+                };
+                let put32 = |data: &mut [u8], off: usize, v: u32| {
+                    data[off..off + 4].copy_from_slice(&if endian == 1 { v.to_le_bytes() } else { v.to_be_bytes() });
+                };
+                if class == 1 {
+                    put32(&mut data, 28, 64);
+                    put16(&mut data, 42, 32);
+                    put16(&mut data, 44, 5000);
+                } else {
+                    data[if endian == 1 { 32 } else { 39 }] = 64;
+                    put16(&mut data, 54, 56);
+                    put16(&mut data, 56, 5000);
+                }
+                for i in 0..5000 {
+                    let off = 64 + i * if class == 1 { 32 } else { 56 };
+                    put32(&mut data, off, 1);
+                }
+                compare(&data);
+                assert_eq!(program_headers(&data).unwrap().len(), 4096);
+                for len in 0..200 {
+                    compare(&data[..len]);
+                }
+                for pos in 0..128 {
+                    let old = data[pos];
+                    data[pos] = 255;
+                    compare(&data);
+                    data[pos] = old;
+                }
+            }
+        }
+        compare(b"not elf");
     }
 }

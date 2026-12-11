@@ -300,14 +300,21 @@ impl Writer<'_> {
         }
     }
 
-    /// Write one output; false when it was skipped (limits, name clash, unsafe path).
-    fn write(&mut self, rel: &[String], data: &[u8], meta: Value, level: u32) -> bool {
-        let shown = rel.join("/");
-        if self.files >= self.max_files || data.len() as u64 > self.remaining() {
+    fn permits(&mut self, rel: &[String], bytes: u64) -> bool {
+        if self.files >= self.max_files || bytes > self.remaining() {
             self.truncated = true;
-            self.skip(&shown, "output file or byte limit reached");
+            self.skip(&rel.join("/"), "output file or byte limit reached");
             return false;
         }
+        true
+    }
+
+    /// Write one output; false when it was skipped (limits, name clash, unsafe path).
+    fn write(&mut self, rel: &[String], data: &[u8], meta: Value, level: u32) -> bool {
+        if !self.permits(rel, data.len() as u64) {
+            return false;
+        }
+        let shown = rel.join("/");
         match write_new_file(self.root, rel, data) {
             Ok(_) => {
                 self.files += 1;
@@ -333,6 +340,20 @@ impl Writer<'_> {
 
 /// Unpacked output: (relative path, bytes, action, folder for what is carved out of it).
 type Produced = (Vec<String>, Vec<u8>, &'static str, Vec<String>);
+
+fn write_produced(w: &mut Writer<'_>, jobs: &mut Vec<Job>, output: Produced, mut meta: Value, parent: &str, level: u32) {
+    let (rel, data, action, scan_dir) = output;
+    if let Value::Object(object) = &mut meta {
+        object.insert("parent".into(), json!(parent));
+        if action != "carved" {
+            object.insert("offset".into(), Value::Null);
+        }
+    }
+    let shown = rel.join("/");
+    if w.write(&rel, &data, meta, level) && !data.is_empty() {
+        jobs.push(Job { data, dir: scan_dir, level, parent: shown, base: 0 });
+    }
+}
 
 fn child(dir: &[String], name: String) -> Vec<String> {
     let mut v = dir.to_vec();
@@ -375,6 +396,8 @@ fn firmware_image_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     let mut deeper_than_limit = 0usize;
     let mut jobs = vec![Job { data: data.to_vec(), dir: Vec::new(), level: 0, parent: "<input>".into(), base }];
     let mut scanned = 0usize;
+    let mut scan_truncated = false;
+    let mut member_scan_truncated = false;
     while let Some(job) = jobs.pop() {
         ctx.cancel.check()?;
         scanned += 1;
@@ -383,6 +406,7 @@ fn firmware_image_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         if scan.cancelled {
             return Err(ToolError::cancelled());
         }
+        scan_truncated |= scan.truncated;
         let regions = scan.regions;
         for (k, r) in regions.iter().enumerate() {
             ctx.cancel.check()?;
@@ -444,8 +468,8 @@ fn firmware_image_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
                             for wmsg in &fsimg.warnings {
                                 w.skip(&format!("{label}.extracted"), format!("{kind}: {wmsg}"));
                             }
-                            let mut wrote_any = false;
-                            for e in &fsimg.entries {
+                            let mut has_files = false;
+                            for e in fsimg.entries {
                                 ctx.cancel.check()?;
                                 if e.kind != FsKind::File {
                                     if e.kind == FsKind::Symlink {
@@ -453,7 +477,8 @@ fn firmware_image_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
                                     }
                                     continue;
                                 }
-                                let Some(d) = &e.data else {
+                                has_files = true;
+                                let Some(d) = e.data else {
                                     w.skip(&format!("{label}.extracted/{}", e.path), "file data not recovered");
                                     continue;
                                 };
@@ -461,13 +486,12 @@ fn firmware_image_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
                                     Ok(c) => {
                                         let mut rel = sub.clone();
                                         rel.extend(c.iter().cloned());
-                                        produced.push((rel, d.clone(), "filesystem-file", member_dir(&sub, &c)));
-                                        wrote_any = true;
+                                        produced.push((rel, d, "filesystem-file", member_dir(&sub, &c)));
                                     }
                                     Err(why) => w.skip(&format!("{label}.extracted/{}", e.path), format!("refused: {why}")),
                                 }
                             }
-                            if !wrote_any && fsimg.entries.iter().all(|e| e.kind != FsKind::File) {
+                            if !has_files {
                                 *not_unpacked.entry(r.kind).or_default() += 1;
                             }
                         }
@@ -476,17 +500,33 @@ fn firmware_image_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
                 }
                 (Unpack::Members, "zip") => match zip::parse(slice, p.max_output_files.saturating_mul(2)) {
                     Ok(z) => {
+                        member_scan_truncated |= z.truncated;
                         for e in z.entries.iter().filter(|e| !e.is_dir) {
                             ctx.cancel.check()?;
-                            match (safe_components(&e.name), zip::read_entry(slice, e, w.remaining())) {
-                                (Ok(c), Ok(d)) => {
-                                    let mut rel = sub.clone();
-                                    rel.extend(c.iter().cloned());
-                                    let scan_dir = member_dir(&sub, &c);
-                                    produced.push((rel, d, "member", scan_dir));
+                            let shown = format!("{label}.extracted/{}", e.name);
+                            let c = match safe_components(&e.name) {
+                                Ok(c) => c,
+                                Err(why) => {
+                                    w.skip(&shown, format!("refused: {why}"));
+                                    continue;
                                 }
-                                (Err(why), _) => w.skip(&format!("{label}.extracted/{}", e.name), format!("refused: {why}")),
-                                (_, Err(err)) => w.skip(&format!("{label}.extracted/{}", e.name), err.to_string()),
+                            };
+                            let mut rel = sub.clone();
+                            rel.extend(c.iter().cloned());
+                            if !w.permits(&rel, e.uncompressed_size) {
+                                continue;
+                            }
+                            match zip::read_entry(slice, e, w.remaining()) {
+                                Ok(d) => {
+                                    let scan_dir = member_dir(&sub, &c);
+                                    // Charge this member before decoding the next one. Failed writes
+                                    // leave the budget available to later members.
+                                    write_produced(&mut w, &mut jobs, (rel, d, "member", scan_dir), meta("member"), &parent_rel, level);
+                                }
+                                Err(err) => {
+                                    w.truncated |= matches!(&err, zip::ZipError::TooLarge(_));
+                                    w.skip(&shown, err.to_string());
+                                }
                             }
                         }
                     }
@@ -496,6 +536,7 @@ fn firmware_image_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
                     let listing = if kind == "tar" { tarcpio::tar(slice, p.max_output_files) } else { tarcpio::cpio(slice, p.max_output_files) };
                     match listing {
                         Some(l) => {
+                            member_scan_truncated |= l.truncated;
                             for m in &l.members {
                                 ctx.cancel.check()?;
                                 let shown = format!("{label}.extracted/{}", m.name);
@@ -547,18 +588,9 @@ fn firmware_image_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
                 }
                 _ => {}
             }
-            for (rel, d, action, scan_dir) in produced {
-                let mut m = meta(action);
-                if let Value::Object(o) = &mut m {
-                    o.insert("parent".into(), json!(parent_rel));
-                    if action != "carved" {
-                        o.insert("offset".into(), Value::Null);
-                    }
-                }
-                let shown = rel.join("/");
-                if w.write(&rel, &d, m, level) && !d.is_empty() {
-                    jobs.push(Job { data: d, dir: scan_dir, level, parent: shown, base: 0 });
-                }
+            for output in produced {
+                let m = meta(output.2);
+                write_produced(&mut w, &mut jobs, output, m, &parent_rel, level);
             }
         }
     }
@@ -605,7 +637,20 @@ fn firmware_image_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     if w.truncated {
         lims.push(Limitation::new("truncated", "The output byte or file limit stopped extraction; raise max_output_bytes or max_output_files."));
     }
-    let complete = !w.truncated && w.skipped.is_empty() && deeper_than_limit == 0;
+    if scan_truncated {
+        lims.push(Limitation::new(
+            "truncated",
+            format!("A scan stopped at max_regions={}; extract smaller ranges to recover omitted regions.", ScanOptions::default().max_regions),
+        ));
+    }
+    if member_scan_truncated {
+        lims.push(Limitation::new(
+            "truncated",
+            "An archive member scan stopped early; inspect the archive or raise max_output_files if the member limit was reached.",
+        ));
+    }
+    let truncated = w.truncated || scan_truncated || member_scan_truncated;
+    let complete = !truncated && w.skipped.is_empty() && deeper_than_limit == 0;
     let ev = builder(
         ctx,
         "firmware_image_extract",
@@ -624,7 +669,7 @@ fn firmware_image_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         "outputs": listed,
         "skipped": w.skipped,
         "not_unpacked": not_unpacked,
-        "truncated": w.truncated,
+        "truncated": truncated,
     }))
     .summary(summary)
     .confidence(Confidence::Observed)
@@ -781,6 +826,53 @@ mod tests {
         assert!(err.message.contains("already exists"));
         assert!(call_err(&e, "firmware_image_extract", json!({"path": p, "output_directory": "rel/out"})).message.contains("absolute"));
         std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn extraction_reports_a_scan_cap_as_partial_coverage() {
+        let mut elf = vec![0; 121];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        for (offset, value) in [(16, 2u16), (18, 62), (52, 64), (54, 56), (56, 1), (58, 64)] {
+            elf[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        for (offset, value) in [(20, 1u32), (64, 1), (68, 5)] {
+            elf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        for (offset, value) in [(24, 0x400078u64), (32, 64), (80, 0x400000), (88, 0x400000), (96, 121), (104, 121), (112, 4096)] {
+            elf[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        elf[120] = 0xc3;
+        let root = tempfile::tempdir().unwrap();
+        let input = root.path().join("many-elf.bin");
+        std::fs::write(&input, elf.repeat(2001)).unwrap();
+        let e = Engine::new(crate::testing::session());
+        let listing = call(&e, "firmware_regions_list", json!({"path": input, "max_regions": 2002, "limit": 5000}));
+        assert_eq!(listing["result"]["regions_total"], 2001);
+        assert_eq!(listing["result"]["truncated"], false);
+        let out = root.path().join("out");
+        let v = call(&e, "firmware_image_extract", json!({"path": input, "output_directory": out, "limit": 1}));
+        assert_eq!(v["result"]["files_written"], 2000);
+        assert_eq!(v["result"]["bytes_written"], 242000);
+        assert_eq!(v["result"]["skipped"], json!([]));
+        assert_eq!(v["result"]["outputs"].as_array().unwrap().len(), 1);
+        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["outputs"].as_array().unwrap().len(), 2000);
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2001);
+        assert_eq!(std::fs::read(out.join(format!("{:x}-elf.bin", 1999 * 121))).unwrap(), elf);
+        assert!(!out.join(format!("{:x}-elf.bin", 2000 * 121)).exists());
+        assert_eq!(v["result"]["truncated"], true);
+        assert_eq!(v["coverage"]["status"], "partial");
+        assert!(v["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "truncated" && l["message"].as_str().unwrap().contains("2000")));
+        let ranged_out = root.path().join("ranged-out");
+        let ranged = call(
+            &e,
+            "firmware_image_extract",
+            json!({"path": input, "output_directory": ranged_out, "range": {"offset": 2000 * 121, "length": 121}, "limit": 1}),
+        );
+        assert_eq!(ranged["result"]["files_written"], 1);
+        assert_eq!(ranged["result"]["truncated"], false);
+        assert_eq!(ranged["coverage"]["status"], "complete");
+        assert_eq!(std::fs::read(ranged_out.join(format!("{:x}-elf.bin", 2000 * 121))).unwrap(), elf);
     }
 
     #[test]

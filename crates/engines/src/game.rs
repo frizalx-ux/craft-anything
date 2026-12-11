@@ -28,6 +28,7 @@ pub enum Made {
     Love,
     CryEngine,
     Cocos,
+    Axmol,
 }
 
 impl Made {
@@ -45,6 +46,7 @@ impl Made {
             Made::Love => "LÖVE",
             Made::CryEngine => "CryEngine",
             Made::Cocos => "Cocos",
+            Made::Axmol => "Axmol",
         }
     }
 }
@@ -118,9 +120,15 @@ impl Builder {
 
     /// Roughly what getting it involves, in plain words.
     pub fn needs(self) -> &'static str {
+        self.needs_for(std::env::consts::OS)
+    }
+
+    /// [`needs`](Builder::needs) for a named OS, so every platform's words are testable here.
+    fn needs_for(self, os: &str) -> &'static str {
         match self {
             Builder::Unity => "About 10 GB. Free for personal use with a Unity account.",
-            Builder::Unreal if cfg!(target_os = "linux") => "An Unreal Engine Linux installation with its bundled Clang C++ toolchain.",
+            Builder::Unreal if os == "linux" => "An Unreal Engine Linux installation with its bundled Clang C++ toolchain.",
+            Builder::Unreal if os == "macos" => "About 60 GB, an Epic Games account, and Xcode.",
             Builder::Unreal => "About 60 GB, an Epic Games account, and Visual Studio's C++ tools.",
             Builder::Godot => "A small download (under 200 MB). Free, no account needed.",
             Builder::Rust => "The Rust toolchain (rustup.rs).",
@@ -172,7 +180,7 @@ pub fn detect_in(files: &[(String, PathBuf)]) -> Option<Found> {
         return Some(found(Made::Godot, Some(v), l, Some("Its game data is packed inside the program.")));
     }
     type Rule<'a> = (Made, &'a dyn Fn(&str) -> bool);
-    let rules: [Rule; 9] = [
+    let rules: [Rule; 10] = [
         (Made::Source, &|l| file_name(l) == "gameinfo.txt" || l.ends_with("_dir.vpk")),
         (Made::Cube, &|l| l.starts_with("packages/") && (l.ends_with(".cgz") || l.ends_with(".ogz"))),
         (Made::GameMaker, &|l| ["data.win", "game.unx", "game.ios"].contains(&file_name(l))),
@@ -181,6 +189,7 @@ pub fn detect_in(files: &[(String, PathBuf)]) -> Option<Found> {
         (Made::MonoGame, &|l| ["monogame.framework.dll", "microsoft.xna.framework.dll", "fna.dll"].contains(&file_name(l))),
         (Made::Love, &|l| file_name(l) == "love.dll" || l.ends_with(".love")),
         (Made::CryEngine, &|l| file_name(l) == "crysystem.dll"),
+        (Made::Axmol, &|l| ["axmol.dll", "libaxmol.so", "libaxmol.dylib"].contains(&file_name(l))),
         (Made::Cocos, &|l| file_name(l).starts_with("libcocos2d")),
     ];
     rules.iter().find_map(|(engine, pred)| find(*pred).map(|(l, _)| found(*engine, None, l, None)))
@@ -542,8 +551,12 @@ pub struct Places {
     pub program_data: Option<PathBuf>,
     pub app_data: Option<PathBuf>,
     pub home: Option<PathBuf>,
+    /// The Steam client location registered on Windows, if present.
+    pub steam_root: Option<PathBuf>,
     /// An explicit Unreal installation root, preferred over registered installations when valid.
     pub unreal_root: Option<PathBuf>,
+    /// Explicit Visual Studio or VC toolset directories (`VSINSTALLDIR`, `VCINSTALLDIR`, `VCToolsInstallDir`).
+    pub vs_roots: Vec<PathBuf>,
     pub applications: Option<PathBuf>,
     /// Craft Anything's own engine store (where it puts Godot).
     pub store: PathBuf,
@@ -555,12 +568,22 @@ impl Places {
     /// Capture environment-based search locations and the supplied engine store, with PATH lookup enabled.
     pub fn here(store: PathBuf) -> Places {
         let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
+        #[cfg(windows)]
+        let steam_root = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+            .open_subkey(r"Software\Valve\Steam")
+            .ok()
+            .and_then(|key| key.get_value::<String, _>("SteamPath").ok())
+            .map(PathBuf::from);
+        #[cfg(not(windows))]
+        let steam_root = None;
         Places {
             program_files: [env("ProgramFiles"), env("ProgramFiles(x86)"), env("ProgramW6432")].into_iter().flatten().collect(),
             program_data: env("ProgramData"),
             app_data: env("APPDATA"),
             home: env("HOME").or_else(|| env("USERPROFILE")),
+            steam_root,
             unreal_root: env("UE_ROOT"),
+            vs_roots: [env("VSINSTALLDIR"), env("VCINSTALLDIR"), env("VCToolsInstallDir")].into_iter().flatten().collect(),
             applications: cfg!(target_os = "macos").then(|| PathBuf::from("/Applications")),
             store,
             use_path: true,
@@ -577,7 +600,11 @@ pub fn inventory(p: &Places) -> Inventory {
     if let Some(cargo) = p.use_path.then(|| craft_anything_platform::which("cargo")).flatten() {
         engines.push(Installed { builder: Builder::Rust, version: String::new(), program: cargo });
     }
-    engines.sort_by(|a, b| (a.builder as u8).cmp(&(b.builder as u8)).then_with(|| version_key(&b.version).cmp(&version_key(&a.version))));
+    // Unity's own editor before a Tuanjie one of any version: a Unity project needs no switch (#2788).
+    let tuanjie = |i: &Installed| i.program.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Tuanjie.exe"));
+    engines.sort_by(|a, b| {
+        (a.builder as u8).cmp(&(b.builder as u8)).then_with(|| tuanjie(a).cmp(&tuanjie(b))).then_with(|| version_key(&b.version).cmp(&version_key(&a.version)))
+    });
     engines.dedup_by(|a, b| a.program == b.program);
     let cpp_tools = cpp_tools(p, engines.iter().find(|i| i.builder == Builder::Unreal));
     let first = |paths: Vec<PathBuf>| paths.into_iter().find(|x| x.exists());
@@ -608,25 +635,63 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
 
 fn unity_editors(p: &Places) -> Vec<Installed> {
     let mut roots: Vec<PathBuf> = p.program_files.iter().map(|pf| pf.join("Unity/Hub/Editor")).collect();
+    // Tuanjie, an editor built on Unity 2022 LTS, installs the same way from its own Hub (#2788).
+    roots.extend(p.program_files.iter().map(|pf| pf.join("Tuanjie/Hub/Editor")));
     roots.extend(p.applications.iter().map(|a| a.join("Unity/Hub/Editor")));
     roots.extend(p.home.iter().map(|h| h.join("Unity/Hub/Editor")));
-    // Unity Hub's "install location" setting: a JSON string with the folder.
-    if let Some(s) = p.app_data.as_ref().and_then(|a| std::fs::read_to_string(a.join("UnityHub/secondaryInstallPath.json")).ok())
-        && let Ok(path) = serde_json::from_str::<String>(&s).map(PathBuf::from)
-        && !path.as_os_str().is_empty()
-    {
-        roots.push(path);
+    // Unity Hub's own folder: under %APPDATA% on Windows, under the home folder elsewhere.
+    let hub = (p.app_data.iter().map(|a| a.join("UnityHub")))
+        .chain(p.home.iter().flat_map(|h| [h.join("Library/Application Support/UnityHub"), h.join(".config/UnityHub")]));
+    let mut found = Vec::new();
+    for hub in hub {
+        // Unity Hub's "install location" setting: a JSON string with the folder.
+        if let Some(s) = std::fs::read_to_string(hub.join("secondaryInstallPath.json")).ok()
+            && let Ok(path) = serde_json::from_str::<String>(&s).map(PathBuf::from)
+            && !path.as_os_str().is_empty()
+        {
+            roots.push(path);
+        }
+        // Editors added with "Locate" can be anywhere; the Hub lists each one's version and program.
+        for list in ["editors-v2.json", "editors.json"] {
+            let mut text = Vec::new();
+            if let Ok(f) = std::fs::File::open(hub.join(list))
+                && f.take(1 << 20).read_to_end(&mut text).is_ok()
+                && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&text)
+            {
+                unity_located(&v, 0, &mut found);
+            }
+        }
     }
-    let exes = ["Editor/Unity.exe", "Unity.app/Contents/MacOS/Unity", "Editor/Unity"];
-    roots
-        .iter()
-        .flat_map(|r| subdirs(r))
-        .filter_map(|dir| {
-            let program = exes.iter().map(|e| dir.join(e)).find(|e| e.is_file())?;
-            let version = dir.file_name()?.to_string_lossy().into_owned();
-            Some(Installed { builder: Builder::Unity, version, program })
-        })
-        .collect()
+    let exes = ["Editor/Unity.exe", "Unity.app/Contents/MacOS/Unity", "Editor/Unity", "Editor/Tuanjie.exe"];
+    found.extend(roots.iter().flat_map(|r| subdirs(r)).filter_map(|dir| {
+        let program = exes.iter().map(|e| dir.join(e)).find(|e| e.is_file())?;
+        let version = dir.file_name()?.to_string_lossy().into_owned();
+        Some(Installed { builder: Builder::Unity, version, program })
+    }));
+    found
+}
+
+/// The editors in Unity Hub's list. Its layout differs between Hub versions (entries keyed by
+/// version, or in an array under `data`; `location` a string or an array), so take every entry
+/// with a version and a location, wherever it sits.
+fn unity_located(v: &serde_json::Value, depth: u8, out: &mut Vec<Installed>) {
+    if let (Some(version), Some(location)) = (v.get("version").and_then(|x| x.as_str()), v.get("location")) {
+        let paths = location.as_array().map_or(std::slice::from_ref(location), Vec::as_slice);
+        for path in paths.iter().filter_map(|x| x.as_str()).map(PathBuf::from).filter(|x| x.is_absolute()) {
+            // macOS lists the app bundle, the others the program itself.
+            let program = if path.is_dir() { path.join("Contents/MacOS/Unity") } else { path };
+            if program.is_file() {
+                out.push(Installed { builder: Builder::Unity, version: version.to_owned(), program });
+            }
+        }
+    } else if depth < 4 {
+        let inner: Box<dyn Iterator<Item = &serde_json::Value>> = match v {
+            serde_json::Value::Object(m) => Box::new(m.values()),
+            serde_json::Value::Array(a) => Box::new(a.iter()),
+            _ => return,
+        };
+        inner.for_each(|x| unity_located(x, depth + 1, out));
+    }
 }
 
 /// Prefer a valid absolute `UE_ROOT`; otherwise discover installs in registries and standard folders.
@@ -713,6 +778,9 @@ fn godot_installs(p: &Places) -> Vec<Installed> {
                 return None;
             }
             let program = if name.ends_with(".app") { path.join("Contents/MacOS/Godot") } else { path };
+            if !program.is_file() {
+                return None;
+            }
             let version = name.trim_start_matches("Godot_v").split('-').next()?.to_string();
             Some(Installed { builder: Builder::Godot, version, program })
         })
@@ -724,7 +792,76 @@ fn godot_installs(p: &Places) -> Vec<Installed> {
             }
         }
     }
+    v.extend(steam_godot_installs(p));
     v
+}
+
+/// Find the Windows editor in Steam's main folder or one of its configured libraries.
+fn steam_godot_installs(p: &Places) -> Vec<Installed> {
+    let roots: std::collections::BTreeSet<_> =
+        p.steam_root.iter().cloned().chain(p.program_files.iter().map(|dir| dir.join("Steam"))).filter(|p| p.is_absolute()).collect();
+    let mut editors = std::collections::BTreeSet::new();
+    roots
+        .into_iter()
+        .flat_map(|root| {
+            let other_libraries = steam_library_paths(&root);
+            std::iter::once(root).chain(other_libraries)
+        })
+        .filter_map(|library| {
+            let editor = steam_godot_editor(&library.join("steamapps/common/Godot Engine"))?;
+            // Steam's registry and library paths can spell the same location with different casing.
+            let identity = editor.program.canonicalize().unwrap_or_else(|_| editor.program.clone());
+            editors.insert(identity).then_some(editor)
+        })
+        .collect()
+}
+
+/// Steam uses the same launch filenames for Godot 3 and 4. The projects we generate require 4.
+fn steam_godot_editor(folder: &Path) -> Option<Installed> {
+    for exe in ["godot.windows.opt.tools.64.exe", "godot.windows.opt.tools.32.exe"] {
+        let program = folder.join(exe);
+        if program.is_file()
+            && let Some(info) = std::fs::File::open(&program).ok().and_then(craft_anything_formats::pe::read_file_version)
+            && let Some(version) = info.product_version
+            && version.starts_with("4.")
+        {
+            // Godot writes major.minor.patch.0 into its Windows product version.
+            return Some(Installed { builder: Builder::Godot, version: version.strip_suffix(".0").unwrap_or(&version).to_string(), program });
+        }
+    }
+    // A manually installed release can keep its download name in the Steam folder.
+    std::fs::read_dir(folder)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let release = name.to_str()?.strip_prefix("Godot_v")?;
+            let release = release.strip_suffix("_win64.exe").or_else(|| release.strip_suffix("_win32.exe"))?;
+            let version = release.split('-').next()?;
+            if !version.starts_with("4.") || !version.split('.').all(|n| n.parse::<u16>().is_ok()) || !entry.path().is_file() {
+                return None;
+            }
+            Some(Installed { builder: Builder::Godot, version: version.to_string(), program: entry.path() })
+        })
+        .max_by_key(|i| (version_key(&i.version), i.program.clone()))
+}
+
+/// Steam writes one quoted `path` entry per library, with backslashes doubled.
+fn steam_library_paths(root: &Path) -> Vec<PathBuf> {
+    let Ok(file) = std::fs::File::open(root.join("steamapps/libraryfolders.vdf")) else { return Vec::new() };
+    let mut config = String::new();
+    if file.take(1 << 20).read_to_string(&mut config).is_err() {
+        return Vec::new();
+    }
+    config
+        .lines()
+        .filter_map(|line| {
+            let value = line.trim().strip_prefix("\"path\"")?.trim();
+            let value = value.strip_prefix('"')?.strip_suffix('"')?;
+            let path = PathBuf::from(value.replace("\\\\", "\\"));
+            path.is_absolute().then_some(path)
+        })
+        .collect()
 }
 
 /// Check filesystem presence of MSVC, Xcode, or the selected Linux engine's bundled Clang.
@@ -733,14 +870,50 @@ fn cpp_tools(p: &Places, unreal: Option<&Installed>) -> bool {
     if p.applications.as_ref().is_some_and(|a| a.join("Xcode.app").exists()) {
         return true;
     }
-    // Visual Studio <year>/<edition>/VC/Tools/MSVC, in either Program Files.
-    if p.program_files.iter().flat_map(|pf| subdirs(&pf.join("Microsoft Visual Studio"))).flat_map(|y| subdirs(&y)).any(|e| e.join("VC/Tools/MSVC").is_dir()) {
+    // Visual Studio <year>/<edition>/VC/Tools/MSVC in Program Files, instances registered in
+    // ProgramData, or an explicit Visual Studio / VC developer environment.
+    if p.program_files
+        .iter()
+        .flat_map(|pf| subdirs(&pf.join("Microsoft Visual Studio")))
+        .flat_map(|y| subdirs(&y))
+        .chain(vs_instance_roots(p))
+        .chain(p.vs_roots.iter().filter(|r| r.is_absolute()).cloned())
+        .any(|root| has_msvc_tools(&root))
+    {
         return true;
     }
     // A system clang can have the wrong version or sysroot. Look inside the selected Linux engine.
     let Some(unreal) = unreal.filter(|i| i.program.ends_with("Engine/Binaries/Linux/UnrealEditor")) else { return false };
     let Some(root) = unreal.program.ancestors().nth(4) else { return false };
     subdirs(&root.join("Engine/Extras/ThirdPartyNotUE/SDKs/HostLinux/Linux_x64")).iter().any(|sdk| sdk.join("x86_64-unknown-linux-gnu/bin/clang++").is_file())
+}
+
+/// Visual Studio installation roots registered by the Visual Studio Installer under `ProgramData`.
+fn vs_instance_roots(p: &Places) -> Vec<PathBuf> {
+    let Some(program_data) = &p.program_data else { return Vec::new() };
+    let mut roots = Vec::new();
+    for inst in subdirs(&program_data.join("Microsoft/VisualStudio/Packages/_Instances")) {
+        let Some(bytes) = head(&inst.join("state.json"), 4 << 20) else { continue };
+        let slice = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(slice) else { continue };
+        for key in ["installationPath", "resolvedInstallationPath"] {
+            if let Some(root) = v[key].as_str().map(|s| PathBuf::from(s.trim())).filter(|r| r.is_absolute()) {
+                roots.push(root);
+            }
+        }
+    }
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+/// Whether a Visual Studio installation root, `VC` directory, or `VCToolsInstallDir` contains MSVC tools.
+fn has_msvc_tools(dir: &Path) -> bool {
+    has_msvc_compiler(dir) || ["VC/Tools/MSVC", "Tools/MSVC"].iter().flat_map(|rel| subdirs(&dir.join(rel))).any(|ver| has_msvc_compiler(&ver))
+}
+
+fn has_msvc_compiler(toolset: &Path) -> bool {
+    subdirs(&toolset.join("bin")).iter().flat_map(|h| subdirs(h)).any(|a| a.join("cl.exe").is_file())
 }
 
 // ---- getting one ---------------------------------------------------------------------------------
@@ -772,7 +945,7 @@ pub fn installer(b: Builder) -> Option<(&'static str, &'static str, &'static str
         return None;
     }
     match b {
-        Builder::Unity => Some(("https://public-cdn.cloud.unity3d.com/hub/prod/UnityHubSetup.exe", "UnityHubSetup.exe", "Unity Technologies")),
+        Builder::Unity => Some(("https://public-cdn.cloud.unity3d.com/hub/prod/UnityHubSetup-x64.exe", "UnityHubSetup-x64.exe", "Unity Technologies")),
         Builder::Unreal => Some((
             "https://launcher-public-service-prod06.ol.epicgames.com/launcher/api/installer/download/EpicGamesLauncherInstaller.msi",
             "EpicGamesLauncherInstaller.msi",
@@ -934,6 +1107,14 @@ mod tests {
     }
 
     #[test]
+    fn unreal_needs_names_the_toolchain_for_each_platform() {
+        assert!(Builder::Unreal.needs_for("linux").contains("bundled Clang"));
+        assert!(Builder::Unreal.needs_for("macos").contains("Xcode"));
+        assert!(!Builder::Unreal.needs_for("macos").contains("Visual Studio"));
+        assert!(Builder::Unreal.needs_for("windows").contains("Visual Studio"));
+    }
+
+    #[test]
     fn a_unity_games_stack_comes_from_its_assembly_names() {
         let d = tempfile::tempdir().unwrap();
         let g = d.path();
@@ -1024,6 +1205,22 @@ mod tests {
     }
 
     #[test]
+    fn profiles_axmol_games_with_their_shared_engine_library() {
+        for library in ["Bin/Axmol.dll", "lib/libaxmol.so", "Game.app/Contents/Frameworks/libaxmol.dylib"] {
+            let dir = tempfile::tempdir().unwrap();
+            touch(dir.path(), "axmol-notes.txt", b"notes");
+            assert!(profile(dir.path()).found.is_none());
+
+            touch(dir.path(), library, b"engine library");
+            let game = profile(dir.path());
+            assert_eq!(game.engine.as_deref(), Some("Axmol"), "{library}");
+            let found = game.found.unwrap();
+            assert_eq!(found.clue, library.to_ascii_lowercase());
+            assert_eq!(found.version, None);
+        }
+    }
+
+    #[test]
     fn unity_version_tokens() {
         assert_eq!(unity_version(b"xx 6000.0.23f1 yy").as_deref(), Some("6000.0.23f1"));
         assert_eq!(unity_version(b"5.6.7f1").as_deref(), Some("5.6.7f1"));
@@ -1041,18 +1238,141 @@ mod tests {
         let store = d.path().join("store");
         touch(&store, "godot/Godot_v4.4.1-stable_win64.exe", b"");
         touch(&store, "godot/Godot_v4.4.1-stable_win64_console.exe", b"");
+        touch(&store, "godot/Godot_v4.5.0.app/Contents/Info.plist", b"");
+        std::fs::create_dir_all(store.join("godot/Godot_v4.6.0-stable_win64.exe")).unwrap();
         let p = Places { program_files: vec![pf.clone()], store, ..Default::default() };
         let inv = inventory(&p);
         assert_eq!(inv.best(Builder::Unity).unwrap().version, "6000.0.23f1", "newest first");
         assert_eq!(inv.engines.iter().filter(|i| i.builder == Builder::Unity).count(), 2);
         assert_eq!(inv.best(Builder::Godot).unwrap().version, "4.4.1");
-        assert_eq!(inv.engines.iter().filter(|i| i.builder == Builder::Godot).count(), 1, "the console helper isn't the editor");
+        assert_eq!(inv.engines.iter().filter(|i| i.builder == Builder::Godot).count(), 1, "only valid editor files count");
         assert_eq!(inv.best(Builder::Unreal).unwrap().version, "5.4");
         assert!(inv.unity_hub.is_some() && inv.epic_launcher.is_none());
         assert!(!inv.ready(Builder::Unreal), "Unreal also needs C++ tools");
-        touch(&pf, "Microsoft Visual Studio/2022/Community/VC/Tools/MSVC/14.40/x", b"");
+        std::fs::create_dir_all(pf.join("Microsoft Visual Studio/2022/Community/VC/Tools/MSVC/14.40")).unwrap();
+        assert!(!inventory(&p).ready(Builder::Unreal), "an empty MSVC version folder has no compiler");
+        touch(&pf, "Microsoft Visual Studio/2022/Community/VC/Tools/MSVC/14.40/bin/Hostx64/x64/cl.exe", b"");
         assert!(inventory(&p).ready(Builder::Unreal));
         assert!(!inv.ready(Builder::Rust), "PATH isn't searched here");
+    }
+
+    #[test]
+    fn finds_a_tuanjie_editor_without_unity() {
+        let d = tempfile::tempdir().unwrap();
+        let pf = d.path().join("pf");
+        touch(&pf, "Tuanjie/Hub/Editor/2022.3.62t18/Editor/Tuanjie.exe", b"");
+        let p = Places { program_files: vec![pf.clone()], store: d.path().join("store"), ..Default::default() };
+        let inv = inventory(&p);
+        let best = inv.best(Builder::Unity).unwrap();
+        assert_eq!(best.version, "2022.3.62t18");
+        assert!(best.program.ends_with("Editor/Tuanjie.exe"));
+        // Beside a Unity editor, Unity's is used even when Tuanjie's version reads as newer.
+        touch(&pf, "Unity/Hub/Editor/2022.3.62f1/Editor/Unity.exe", b"");
+        assert!(inventory(&p).best(Builder::Unity).unwrap().program.ends_with("Editor/Unity.exe"));
+    }
+
+    #[test]
+    fn finds_unity_editors_added_to_the_hub_with_locate() {
+        let d = tempfile::tempdir().unwrap();
+        touch(d.path(), "old/Editor/Unity.exe", b"");
+        touch(d.path(), "new/Editor/Unity.exe", b"");
+        let at = |rel: &str| d.path().join(rel).to_string_lossy().into_owned();
+        // Both layouts: keyed by version with a string, and an array under `data` with an array.
+        let keyed = serde_json::json!({"2019.4.1f1": {"version": "2019.4.1f1", "location": at("old/Editor/Unity.exe"), "manual": true}});
+        let listed = serde_json::json!({"schema_version": "v2", "data": [
+            {"version": "6000.0.23f1", "location": [at("new/Editor/Unity.exe")], "manual": true},
+            {"version": "2021.3.1f1", "location": [at("removed/Editor/Unity.exe")]},
+            {"version": "2020.1.1f1", "location": ["relative/Unity.exe", 7]},
+        ]});
+        touch(d.path(), "roaming/UnityHub/editors.json", keyed.to_string().as_bytes());
+        touch(d.path(), "roaming/UnityHub/editors-v2.json", listed.to_string().as_bytes());
+        let p = Places { app_data: Some(d.path().join("roaming")), store: d.path().join("store"), ..Default::default() };
+        let versions: Vec<String> = inventory(&p).engines.into_iter().map(|i| i.version).collect();
+        assert_eq!(versions, ["6000.0.23f1", "2019.4.1f1"], "newest first; an editor that's gone isn't offered");
+
+        // The Hub lists the editors it installed itself too: found both ways, offered once.
+        touch(d.path(), "pf/Unity/Hub/Editor/2022.3.10f1/Editor/Unity.exe", b"");
+        let own = serde_json::json!([{"version": "2022.3.10f1", "location": [at("pf/Unity/Hub/Editor/2022.3.10f1/Editor/Unity.exe")]}]);
+        touch(d.path(), "roaming/UnityHub/editors-v2.json", own.to_string().as_bytes());
+        let both = Places { program_files: vec![d.path().join("pf")], ..p.clone() };
+        assert_eq!(inventory(&both).engines.iter().filter(|i| i.version == "2022.3.10f1").count(), 1);
+
+        touch(d.path(), "roaming/UnityHub/editors-v2.json", b"{\"data\": [");
+        touch(d.path(), "roaming/UnityHub/editors.json", b"[[[[[[{\"version\": 1, \"location\": {}}]]]]]]");
+        assert!(inventory(&p).engines.is_empty(), "a list that can't be read finds nothing");
+    }
+
+    #[test]
+    fn visual_studio_instance_state_finds_cpp_tools_outside_program_files() {
+        let d = tempfile::tempdir().unwrap();
+        let program_data = d.path().join("ProgramData");
+        let ue = d.path().join("UE_5.8");
+        let vs_custom = d.path().join("Development C++");
+        let vs_dotnet_only = d.path().join("VS DotNet Only");
+        touch(&ue, "Engine/Binaries/Win64/UnrealEditor.exe", b"");
+        touch(
+            &program_data,
+            "Epic/UnrealEngineLauncher/LauncherInstalled.dat",
+            serde_json::json!({"InstallationList": [{"AppName": "UE_5.8", "InstallLocation": ue}]}).to_string().as_bytes(),
+        );
+        std::fs::create_dir_all(vs_dotnet_only.join("VC/Tools/MSVC/14.40")).unwrap();
+        touch(&program_data, "Microsoft/VisualStudio/Packages/_Instances/broken/state.json", b"{not json");
+        touch(
+            &program_data,
+            "Microsoft/VisualStudio/Packages/_Instances/relative/state.json",
+            br#"{"installationPath":"relative/vs","resolvedInstallationPath":""}"#,
+        );
+        touch(
+            &program_data,
+            "Microsoft/VisualStudio/Packages/_Instances/dotnet/state.json",
+            serde_json::json!({"installationPath": vs_dotnet_only}).to_string().as_bytes(),
+        );
+        let mut state = b"\xef\xbb\xbf".to_vec();
+        state.extend(
+            serde_json::json!({
+                "installationVersion": "18.9.12120.119",
+                "installationPath": vs_custom,
+            })
+            .to_string()
+            .into_bytes(),
+        );
+        touch(&program_data, "Microsoft/VisualStudio/Packages/_Instances/459883f2/state.json", &state);
+        std::fs::create_dir_all(vs_custom.join("VC/Tools/MSVC/14.51.36231")).unwrap();
+
+        let places = Places { program_data: Some(program_data), ..Default::default() };
+        let inv = inventory(&places);
+        assert_eq!(inv.best(Builder::Unreal).unwrap().version, "5.8");
+        assert!(!inv.cpp_tools, "an empty MSVC version directory without cl.exe does not establish C++ readiness");
+        assert!(!inv.ready(Builder::Unreal));
+
+        touch(&vs_custom, "VC/Tools/MSVC/14.51.36231/bin/Hostx64/x64/cl.exe", b"");
+        let inv = inventory(&places);
+        assert!(inv.cpp_tools, "MSVC inside a custom Visual Studio installationPath must be recognized");
+        assert!(inv.ready(Builder::Unreal));
+    }
+
+    #[test]
+    fn visual_studio_developer_environment_roots_find_cpp_tools() {
+        let d = tempfile::tempdir().unwrap();
+        let ue = d.path().join("UE_5.8");
+        touch(&ue, "Engine/Binaries/Win64/UnrealEditor.exe", b"");
+        let vc_dir = d.path().join("CustomVS/VC");
+        let vc_tools = vc_dir.join("Tools/MSVC/14.51.36231");
+        std::fs::create_dir_all(&vc_tools).unwrap();
+
+        let mut places = Places {
+            unreal_root: Some(ue),
+            vs_roots: vec![PathBuf::from("relative/vc"), d.path().join("missing"), vc_dir.clone(), vc_tools.clone()],
+            ..Default::default()
+        };
+        assert!(!inventory(&places).ready(Builder::Unreal), "an empty Tools/MSVC/<version> or VCToolsInstallDir without cl.exe is not ready");
+
+        touch(&vc_tools, "bin/HostX64/x64/cl.exe", b"");
+        places.vs_roots = vec![vc_tools];
+        assert!(inventory(&places).ready(Builder::Unreal), "VCToolsInstallDir with cl.exe makes Unreal ready");
+
+        places.vs_roots = vec![vc_dir];
+        assert!(inventory(&places).ready(Builder::Unreal), "VCINSTALLDIR with Tools/MSVC/<version>/bin/<Host>/<arch>/cl.exe makes Unreal ready");
     }
 
     #[test]
@@ -1139,6 +1459,73 @@ mod tests {
         assert_eq!(inv.engines.iter().filter(|i| i.builder == Builder::Unreal).count(), 2);
         assert!(!inv.cpp_tools, "an older engine's compiler cannot establish readiness for the selected engine");
         assert!(!inv.ready(Builder::Unreal));
+    }
+
+    fn steam_editor_pe(major: u16, minor: u16, patch: u16) -> Vec<u8> {
+        // Give the testkit PE the fixed product version used by Godot (major.minor.patch.0).
+        let mut pe = craft_anything_testkit::pe64();
+        let fixed = pe.windows(4).position(|w| w == 0xfeef04bdu32.to_le_bytes()).unwrap();
+        let ms = (u32::from(major) << 16) | u32::from(minor);
+        pe[fixed + 16..fixed + 20].copy_from_slice(&ms.to_le_bytes());
+        pe[fixed + 20..fixed + 24].copy_from_slice(&(u32::from(patch) << 16).to_le_bytes());
+        pe
+    }
+
+    #[test]
+    fn finds_godot_in_steams_default_and_secondary_libraries() {
+        let d = tempfile::tempdir().unwrap();
+        let program_files = d.path().join("Program Files (x86)");
+        let steam = program_files.join("Steam");
+        let secondary = d.path().join("Steam Library");
+        let editor = "steamapps/common/Godot Engine/godot.windows.opt.tools.64.exe";
+        let places = Places { program_files: vec![program_files], store: d.path().join("store"), ..Default::default() };
+
+        let pe = steam_editor_pe(4, 7, 2);
+        touch(&steam, editor, &pe);
+        assert_eq!(inventory(&places).best(Builder::Godot).map(|i| i.program.clone()), Some(steam.join(editor)));
+        let registered = Places { steam_root: Some(steam.join("steamapps/..")), ..places.clone() };
+        let editors = inventory(&registered).engines.into_iter().filter(|i| i.builder == Builder::Godot).count();
+        assert_eq!(editors, 1, "the registry and Program Files can point to the same editor");
+        std::fs::remove_file(steam.join(editor)).unwrap();
+
+        let library_path = secondary.to_string_lossy().replace('\\', "\\\\");
+        touch(
+            &steam,
+            "steamapps/libraryfolders.vdf",
+            format!("\"libraryfolders\"\n{{\n\t\"1\"\n\t{{\n\t\t\"path\"\t\t\"{library_path}\"\n\t}}\n}}\n").as_bytes(),
+        );
+        let places = Places { steam_root: Some(steam), program_files: Vec::new(), ..places };
+        let program = secondary.join(editor);
+        std::fs::create_dir_all(&program).unwrap();
+        assert!(!inventory(&places).ready(Builder::Godot));
+        std::fs::remove_dir(&program).unwrap();
+        touch(&secondary, editor, &pe);
+        assert_eq!(inventory(&places).best(Builder::Godot).map(|i| i.program.clone()), Some(program));
+    }
+
+    #[test]
+    fn steam_godot_selects_a_versioned_gui_editor_for_a_godot_4_project() {
+        let root = tempfile::tempdir().unwrap();
+        let places = Places { steam_root: Some(root.path().into()), store: root.path().join("store"), ..Default::default() };
+        let folder = root.path().join("steamapps/common/Godot Engine");
+        let win64 = "godot.windows.opt.tools.64.exe";
+        let win32 = "godot.windows.opt.tools.32.exe";
+        touch(&folder, win64, &steam_editor_pe(3, 6, 2));
+        touch(&folder, win32, b"");
+        touch(&folder, "Godot_v4.8-stable_win64_console.exe", b"");
+        touch(&folder, "Godot_v3.6-stable_win64.exe", b"");
+        assert!(!inventory(&places).ready(Builder::Godot));
+
+        touch(&folder, win32, &steam_editor_pe(4, 7, 2));
+        let inv = inventory(&places);
+        let found = inv.best(Builder::Godot).unwrap();
+        assert_eq!((&found.program, found.version.as_str()), (&folder.join(win32), "4.7.2"));
+        std::fs::remove_file(folder.join(win32)).unwrap();
+        let release = "Godot_v4.6.1-stable_win64.exe";
+        touch(&folder, release, b"");
+        let inv = inventory(&places);
+        let found = inv.best(Builder::Godot).unwrap();
+        assert_eq!((&found.program, found.version.as_str()), (&folder.join(release), "4.6.1"));
     }
 
     #[test]
